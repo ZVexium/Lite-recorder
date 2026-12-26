@@ -31,12 +31,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path staging | Out-Null
           Copy-Item target/release/litecapture.exe staging/
           $ffmpeg = (Get-Command ffmpeg.exe).Source
-          Copy-Item $ffmpeg staging/
+          $ffmpegDir = Split-Path $ffmpeg
+          Copy-Item "$ffmpegDir\\*" staging/ -Recurse -Force
           Set-Content -Path staging/README.txt -Value @"
           Lite Recorder prototype
           Run litecapture.exe. FFmpeg is bundled in this folder.
-          This prototype currently records video only; desktop audio is not implemented.
-          Capture uses FFmpeg gdigrab and CPU x264. It is not yet optimized for minimum FPS impact.
+          App windows are detected through native Windows window enumeration.
+          Desktop mode captures the full virtual desktop using FFmpeg gdigrab.
+          This build currently records video only; desktop audio is not implemented.
+          Encoding uses CPU x264 ultrafast and is not yet hardware accelerated.
           "@
 
       - name: Upload portable build
