@@ -52,11 +52,14 @@ struct CaptureFlags {
     fps: u32,
     bitrate: u32,
     frame_counter: Arc<AtomicU64>,
+    frame_interval_ticks: i64,
 }
 
 struct RecorderCapture {
     encoder: Option<VideoEncoder>,
     frame_counter: Arc<AtomicU64>,
+    frame_interval_ticks: i64,
+    last_encoded_timestamp: Option<i64>,
 }
 
 impl RecorderCapture {
@@ -83,7 +86,12 @@ impl GraphicsCaptureApiHandler for RecorderCapture {
         let audio = AudioSettingsBuilder::new().disabled(true);
         let container = ContainerSettingsBuilder::new();
         let encoder = VideoEncoder::new(video, audio, container, &ctx.flags.output)?;
-        Ok(Self { encoder: Some(encoder), frame_counter: ctx.flags.frame_counter.clone() })
+        Ok(Self {
+            encoder: Some(encoder),
+            frame_counter: ctx.flags.frame_counter.clone(),
+            frame_interval_ticks: ctx.flags.frame_interval_ticks,
+            last_encoded_timestamp: None,
+        })
     }
 
     fn on_frame_arrived(
@@ -92,7 +100,16 @@ impl GraphicsCaptureApiHandler for RecorderCapture {
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
         if let Some(encoder) = self.encoder.as_mut() {
+            let timestamp = frame.timestamp()?.Duration;
+            if let Some(previous) = self.last_encoded_timestamp {
+                // Windows may deliver more updates than the chosen output FPS.
+                // Keep a stable maximum cadence while preserving real capture timestamps.
+                if timestamp.saturating_sub(previous) < self.frame_interval_ticks {
+                    return Ok(());
+                }
+            }
             encoder.send_frame(frame)?;
+            self.last_encoded_timestamp = Some(timestamp);
             self.frame_counter.fetch_add(1, Ordering::Relaxed);
         } else {
             capture_control.stop();
@@ -126,7 +143,10 @@ struct LiteCapture {
     capture_frames: Option<Arc<AtomicU64>>,
     sampled_frame_count: u64,
     actual_capture_fps: u32,
+    last_capture_fps: u32,
+    capture_started_at: Option<Instant>,
     fps_sample_time: Instant,
+    final_height: u32,
     files: Vec<PathBuf>,
     audio_enabled: bool,
     show_cursor: bool,
@@ -173,7 +193,10 @@ impl LiteCapture {
             capture_frames: None,
             sampled_frame_count: 0,
             actual_capture_fps: 0,
+            last_capture_fps: 0,
+            capture_started_at: None,
             fps_sample_time: Instant::now(),
+            final_height: 0,
             files: Vec::new(),
             audio_enabled: false,
             show_cursor: false,
@@ -233,6 +256,20 @@ impl LiteCapture {
         self.output_dir.join(format!("LiteRecorder_{stamp}.mp4"))
     }
 
+    fn finish_capture_rate(&mut self) {
+        let count = self.capture_frames.as_ref()
+            .map(|counter| counter.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        if let Some(started) = self.capture_started_at.take() {
+            let elapsed = started.elapsed().as_secs_f64();
+            if elapsed > 0.0 && count > 0 {
+                self.last_capture_fps = (count as f64 / elapsed).round().max(1.0) as u32;
+            } else {
+                self.last_capture_fps = self.actual_capture_fps.max(1);
+            }
+        }
+    }
+
     fn begin_capture<T>(
         &mut self,
         item: T,
@@ -249,14 +286,22 @@ impl LiteCapture {
         let height = height.max(2) & !1;
         let bitrate = if width >= 3840 { 32_000_000 } else if width >= 2560 { 20_000_000 } else { 12_000_000 };
 
+        let target_fps = self.fps.max(1);
+        // Ask WGC for updates at about twice the desired output cadence. On
+        // high-refresh displays this helps avoid the default interval undershooting.
+        // The callback below still sends no more than the selected output FPS.
+        let update_interval = Duration::from_nanos(500_000_000u64 / target_fps as u64);
+        let frame_interval_ticks = 10_000_000i64 / target_fps as i64;
+
         let frame_counter = Arc::new(AtomicU64::new(0));
         let flags = CaptureFlags {
             output: output.clone(),
             width,
             height,
-            fps: self.fps,
+            fps: target_fps,
             bitrate,
             frame_counter: frame_counter.clone(),
+            frame_interval_ticks,
         };
         let cursor = if self.show_cursor {
             CursorCaptureSettings::WithCursor
@@ -269,7 +314,7 @@ impl LiteCapture {
             cursor,
             DrawBorderSettings::WithoutBorder,
             SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
+            MinimumUpdateIntervalSettings::Custom(update_interval),
             DirtyRegionSettings::Default,
             ColorFormat::Rgba8,
             flags,
@@ -281,6 +326,8 @@ impl LiteCapture {
                 self.capture_frames = Some(frame_counter);
                 self.sampled_frame_count = 0;
                 self.actual_capture_fps = 0;
+                self.last_capture_fps = 0;
+                self.capture_started_at = Some(Instant::now());
                 self.fps_sample_time = Instant::now();
                 self.recording = Some(control);
                 self.status = format!(
@@ -340,6 +387,7 @@ impl LiteCapture {
             let callback = control.callback();
             let finalize_result = callback.lock().finish_encoder();
             let stop_result = control.stop();
+            self.finish_capture_rate();
             self.capture_frames = None;
             self.refresh_files();
 
@@ -348,50 +396,114 @@ impl LiteCapture {
                     if let Some(input) = self.last_file.clone().filter(|p| p.exists()) {
                         if !self.export_running {
                             let ffmpeg = self.ffmpeg.clone();
+                            let final_height = self.final_height;
                             let (tx, rx) = mpsc::channel();
                             self.export_rx = Some(rx);
                             self.export_running = true;
-                            self.status = "Finalising MP4 and preparing faster playback…".into();
+                            self.status = if final_height > 0 {
+                                format!("Creating a {final_height}p saved copy in the background…")
+                            } else {
+                                "Finalising MP4 and preparing faster playback…".into()
+                            };
                             thread::spawn(move || {
-                                let temp = input.with_file_name(format!(
-                                    "{}_faststart.mp4",
-                                    input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording")
-                                ));
-                                let result = Command::new(&ffmpeg)
-                                    .creation_flags(0x08000000)
-                                    .args(["-hide_banner", "-y", "-i"])
-                                    .arg(&input)
-                                    .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
-                                    .arg(&temp)
-                                    .output();
+                                let stem = input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording");
+                                let outcome = if final_height > 0 {
+                                    let mut destination = input.with_file_name(format!("{stem}_{final_height}p.mp4"));
+                                    if destination.exists() {
+                                        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+                                        destination = input.with_file_name(format!("{stem}_{final_height}p_{stamp}.mp4"));
+                                    }
+                                    let temp = destination.with_file_name(format!(
+                                        "{}_encoding.mp4",
+                                        destination.file_stem().and_then(|v| v.to_str()).unwrap_or("recording")
+                                    ));
+                                    let scale = format!("scale=-2:{final_height}:flags=fast_bilinear");
+                                    let encoders = Command::new(&ffmpeg)
+                                        .creation_flags(0x08000000)
+                                        .args(["-hide_banner", "-encoders"])
+                                        .output()
+                                        .ok()
+                                        .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+                                        .unwrap_or_default();
 
-                                let outcome = match result {
-                                    Ok(output) if output.status.success() => {
-                                        let backup = input.with_file_name(format!(
-                                            "{}_before_faststart.mp4",
-                                            input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording")
-                                        ));
-                                        let _ = std::fs::remove_file(&backup);
-                                        match std::fs::rename(&input, &backup) {
-                                            Ok(()) => match std::fs::rename(&temp, &input) {
-                                                Ok(()) => {
-                                                    let _ = std::fs::remove_file(backup);
-                                                    Ok(input.clone())
-                                                }
-                                                Err(e) => {
-                                                    let _ = std::fs::rename(&backup, &input);
-                                                    Err(format!("Playback optimisation couldn't replace the MP4: {e}"))
-                                                }
-                                            },
-                                            Err(e) => Err(format!("Playback optimisation couldn't swap files: {e}")),
+                                    let run_encode = |codec: &str, hardware: bool| {
+                                        let mut command = Command::new(&ffmpeg);
+                                        command.creation_flags(0x08000000)
+                                            .args(["-hide_banner", "-y", "-i"])
+                                            .arg(&input)
+                                            .args(["-map", "0:v:0", "-an", "-vf", &scale, "-fps_mode", "passthrough", "-c:v", codec]);
+                                        if hardware {
+                                            command.args(["-preset", "veryfast", "-global_quality", "26"]);
+                                        } else {
+                                            command.args(["-preset", "ultrafast", "-crf", "23", "-threads", "2"]);
                                         }
+                                        command.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+                                            .arg(&temp)
+                                            .output()
+                                    };
+
+                                    let encode_result = if encoders.contains("h264_qsv") {
+                                        match run_encode("h264_qsv", true) {
+                                            Ok(output) if output.status.success() => Ok(output),
+                                            _ => {
+                                                let _ = std::fs::remove_file(&temp);
+                                                run_encode("libx264", false)
+                                            }
+                                        }
+                                    } else {
+                                        run_encode("libx264", false)
+                                    };
+
+                                    match encode_result {
+                                        Ok(output) if output.status.success() => match std::fs::rename(&temp, &destination) {
+                                            Ok(()) => Ok(destination),
+                                            Err(e) => {
+                                                let _ = std::fs::remove_file(&temp);
+                                                Err(format!("The {final_height}p copy was encoded but could not be saved: {e}"))
+                                            }
+                                        },
+                                        Ok(output) => {
+                                            let _ = std::fs::remove_file(&temp);
+                                            let detail = String::from_utf8_lossy(&output.stderr);
+                                            Err(format!("Original recording is saved, but the {final_height}p copy failed: {}", detail.lines().last().unwrap_or("FFmpeg error")))
+                                        }
+                                        Err(e) => Err(format!("Original recording is saved, but the {final_height}p export couldn't start: {e}")),
                                     }
-                                    Ok(output) => {
-                                        let _ = std::fs::remove_file(&temp);
-                                        let detail = String::from_utf8_lossy(&output.stderr);
-                                        Err(format!("Recording is saved, but playback optimisation failed: {}", detail.lines().last().unwrap_or("FFmpeg error")))
+                                } else {
+                                    let temp = input.with_file_name(format!("{stem}_faststart.mp4"));
+                                    let result = Command::new(&ffmpeg)
+                                        .creation_flags(0x08000000)
+                                        .args(["-hide_banner", "-y", "-i"])
+                                        .arg(&input)
+                                        .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
+                                        .arg(&temp)
+                                        .output();
+
+                                    match result {
+                                        Ok(output) if output.status.success() => {
+                                            let backup = input.with_file_name(format!("{stem}_before_faststart.mp4"));
+                                            let _ = std::fs::remove_file(&backup);
+                                            match std::fs::rename(&input, &backup) {
+                                                Ok(()) => match std::fs::rename(&temp, &input) {
+                                                    Ok(()) => {
+                                                        let _ = std::fs::remove_file(backup);
+                                                        Ok(input.clone())
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = std::fs::rename(&backup, &input);
+                                                        Err(format!("Playback optimisation couldn't replace the MP4: {e}"))
+                                                    }
+                                                },
+                                                Err(e) => Err(format!("Playback optimisation couldn't swap files: {e}")),
+                                            }
+                                        }
+                                        Ok(output) => {
+                                            let _ = std::fs::remove_file(&temp);
+                                            let detail = String::from_utf8_lossy(&output.stderr);
+                                            Err(format!("Recording is saved, but playback optimisation failed: {}", detail.lines().last().unwrap_or("FFmpeg error")))
+                                        }
+                                        Err(e) => Err(format!("Recording is saved; playback optimisation couldn't start: {e}")),
                                     }
-                                    Err(e) => Err(format!("Recording is saved; playback optimisation couldn't start: {e}")),
                                 };
                                 let _ = tx.send(outcome);
                             });
@@ -425,7 +537,7 @@ impl LiteCapture {
         let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("recording");
         let output = input.with_file_name(format!("{stem}_{width}x{height}_{}fps.mp4", self.export_fps));
         let ffmpeg = self.ffmpeg.clone();
-        let source_fps = self.fps;
+        let source_fps = self.last_capture_fps.max(1);
         let output_fps = self.export_fps;
         let (tx, rx) = mpsc::channel();
         self.export_rx = Some(rx);
@@ -521,7 +633,10 @@ impl LiteCapture {
             self.export_rx = None;
             self.export_running = false;
             match result {
-                Ok(path) => self.status = format!("Finished and saved: {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                Ok(path) => {
+                    self.last_file = Some(path.clone());
+                    self.status = format!("Finished and saved: {}", path.file_name().unwrap_or_default().to_string_lossy());
+                }
                 Err(error) => self.status = error,
             }
             self.refresh_files();
@@ -563,6 +678,7 @@ impl eframe::App for LiteCapture {
         let capture_finished = self.recording.as_ref().map(|capture| capture.is_finished()).unwrap_or(false);
         if capture_finished {
             if let Some(capture) = self.recording.take() {
+                self.finish_capture_rate();
                 self.capture_frames = None;
                 self.status = match capture.wait() {
                     Ok(()) => "Capture finished and the MP4 was saved.".into(),
@@ -916,6 +1032,25 @@ impl eframe::App for LiteCapture {
                             ui.selectable_value(&mut self.fps, 120, "120 FPS");
                         });
                         ui.checkbox(&mut self.show_cursor, "Capture mouse cursor (off by default to avoid cursor flicker)");
+                        ui.horizontal(|ui| {
+                            ui.label("Saved video resolution");
+                            egui::ComboBox::from_id_source("final_height")
+                                .selected_text(match self.final_height {
+                                    480 => "480p",
+                                    720 => "720p",
+                                    1080 => "1080p",
+                                    1440 => "1440p",
+                                    _ => "Source / Native",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.final_height, 0, "Source / Native");
+                                    ui.selectable_value(&mut self.final_height, 480, "480p");
+                                    ui.selectable_value(&mut self.final_height, 720, "720p");
+                                    ui.selectable_value(&mut self.final_height, 1080, "1080p");
+                                    ui.selectable_value(&mut self.final_height, 1440, "1440p");
+                                });
+                        });
+                        ui.small("A resized copy is created after you stop recording. Live capture still uses the source size.");
                         ui.add_enabled(false, egui::Checkbox::new(&mut self.audio_enabled, "Desktop audio loopback (coming soon)"));
                         ui.label("Capture FPS is a target; the measured rate depends on the game's frame updates, display, and encoder.");
                     });
