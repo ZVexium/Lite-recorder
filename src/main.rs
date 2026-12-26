@@ -172,7 +172,7 @@ impl LiteCapture {
 
     fn stop(&mut self) {
         if let Some(mut child) = self.recording.take() {
-            if let Some(mut input) = child.stdin.take() { let _ = input.write_all(b"q\\n"); let _ = input.flush(); }
+            if let Some(mut input) = child.stdin.take() { let _ = input.write_all(b"q\n"); let _ = input.flush(); }
             match child.wait() {
                 Ok(status) if status.success() => self.status = "Recording saved and MP4 finalised successfully.".into(),
                 Ok(status) => self.status = format!("FFmpeg exited with {status}. Check the .log file beside the recording."),
