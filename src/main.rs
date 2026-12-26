@@ -976,27 +976,57 @@ Write-Output $exe.FullName
     }
 
     fn nav_button(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str) -> bool {
-        let fill = if selected {
-            egui::Color32::from_rgb(31, 83, 119)
-        } else {
-            egui::Color32::TRANSPARENT
-        };
-        let stroke = if selected {
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(54, 143, 202))
-        } else {
-            egui::Stroke::new(1.0, egui::Color32::TRANSPARENT)
-        };
-        ui.add_sized(
-            [ui.available_width(), 42.0],
-            egui::Button::new(
-                egui::RichText::new(format!("{icon}    {label}"))
-                    .size(14.0)
-                    .color(if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(164, 179, 202) })
+        let response = ui.allocate_response(
+            egui::vec2(ui.available_width(), 42.0),
+            egui::Sense::click()
+        );
+        let hover = ui.ctx().animate_bool(
+            egui::Id::new(("nav-hover", label)),
+            response.hovered(),
+            0.16
+        );
+        let selected_mix = if selected { 1.0 } else { 0.0 };
+        let hover_mix = (hover * 0.42).max(selected_mix);
+        let base = egui::Color32::from_rgb(14, 21, 34);
+        let accent = egui::Color32::from_rgb(31, 83, 119);
+        let hovered = egui::Color32::from_rgb(35, 53, 76);
+        let mix = |a: egui::Color32, b: egui::Color32, t: f32| {
+            let t = t.clamp(0.0, 1.0);
+            egui::Color32::from_rgb(
+                (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
+                (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
+                (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
             )
-            .fill(fill)
-            .stroke(stroke)
-            .rounding(egui::Rounding::same(9.0))
-        ).clicked()
+        };
+        let fill = mix(base, accent, selected_mix);
+        let fill = mix(fill, hovered, if selected { 0.0 } else { hover_mix });
+        let painter = ui.painter();
+        painter.rect_filled(response.rect, egui::Rounding::same(9.0), fill);
+        if selected {
+            painter.rect_filled(
+                egui::Rect::from_min_size(response.rect.min, egui::vec2(3.0, response.rect.height())),
+                egui::Rounding::same(2.0),
+                egui::Color32::from_rgb(75, 185, 255)
+            );
+            painter.rect_stroke(
+                response.rect,
+                egui::Rounding::same(9.0),
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(54, 143, 202))
+            );
+        }
+        let text_color = if selected || response.hovered() {
+            egui::Color32::from_rgb(245, 249, 255)
+        } else {
+            egui::Color32::from_rgb(164, 179, 202)
+        };
+        painter.text(
+            response.rect.left_center() + egui::vec2(14.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{icon}    {label}"),
+            egui::FontId::proportional(14.0),
+            text_color
+        );
+        response.clicked()
     }
 }
 
@@ -1072,8 +1102,10 @@ impl eframe::App for LiteCapture {
                     ui.separator();
                     ui.add_space(10.0);
                     if self.recording.is_some() {
+                        let pulse = ((ctx.input(|i| i.time) * 3.6).sin() * 0.5 + 0.5) as f32;
+                        let alpha = (150.0 + pulse * 105.0) as u8;
                         ui.label(egui::RichText::new("●  RECORDING").strong()
-                            .color(egui::Color32::from_rgb(255, 103, 123)));
+                            .color(egui::Color32::from_rgba_unmultiplied(255, 103, 123, alpha)));
                     } else {
                         ui.label(egui::RichText::new("●  SYSTEM READY").strong()
                             .color(egui::Color32::from_rgb(88, 211, 164)));
@@ -1527,7 +1559,13 @@ impl eframe::App for LiteCapture {
             }
             ui.add_space(18.0);
         });
-        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        // Keep the recording indicator smoothly pulsing only while capturing.
+        // egui's animate_bool handles short hover transitions without a busy loop.
+        ctx.request_repaint_after(if self.recording.is_some() {
+            std::time::Duration::from_millis(33)
+        } else {
+            std::time::Duration::from_millis(150)
+        });
     }
 }
 
