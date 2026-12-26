@@ -17,6 +17,13 @@ A lightweight Windows recording app written in Rust.
 - Exports run in the background and try Intel Quick Sync where available. 4K/8K software fallback uses HEVC to reduce file size.
 - 8K/240 FPS interpolation is an extreme offline workload and may take a very long time or create very large files on integrated-graphics laptops. Keep the recording at 1080p/60 FPS for normal use and experiment with enhancement on a short test clip first.
 
+## AI video upscaling
+- The Recording page can optionally download the official Video2X 6.4.0 Windows CLI package on demand (about 197 MB). The package is not bundled with Lite Recorder; it is fetched from the upstream Video2X release.
+- Real-ESRGAN Plus is offered for general/game footage at 4×. AnimeVideo v3 is offered at 2× for animation. The selected saved-video height is applied after the AI model pass when a specific height is selected.
+- Video2X uses Vulkan and requires an AVX2-capable CPU plus a Vulkan-capable GPU. The upstream project lists Intel HD Graphics 4000 or newer as a supported baseline. Actual speed and compatibility depend on the installed graphics driver and memory. On integrated graphics, AI enhancement can be very slow; use it after recording, not during gameplay.
+- Neural upscaling reconstructs or invents image texture. It can introduce artifacts and does not recover the exact original game-rendered detail.
+- Video2X is a separate AGPL-3.0 project. Lite Recorder downloads its unmodified upstream package only when requested; see the [Video2X source and license](https://github.com/k4yt3x/video2x).
+
 ## Playback finalisation
 After recording, Lite Recorder attempts a stream-copy remux with MP4 fast-start metadata. This can reduce player startup delays; it does not re-encode the video.
 
