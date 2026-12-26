@@ -1,29 +1,25 @@
 # Lite Recorder
 
-Windows desktop recording prototype written in Rust.
+A lightweight Windows recording workspace built in Rust.
 
-## Current prototype features
-- Game-window capture (enter the exact window title) or primary-desktop capture.
-- 30 FPS and 60 FPS options.
-- Manual start/stop recording; F9 toggles and F10 stops.
-- MP4 output.
-- Optional-looking desktop-audio control is currently **not implemented** and is visibly marked inactive in the app. No microphone is captured.
-- Offline Lanczos resizing to 1080p, 1440p, or 4K after recording.
+## Current build
+- Dark, multi-page recording workspace with Home, Sources, Recording, Recordings, Settings, and Keybinds.
+- App-window discovery through the Windows EnumWindows API, with automatic refresh every 3 seconds.
+- Full virtual-desktop capture, including monitors arranged left/right/above the primary display.
+- F9 starts/stops: records the selected app, or the desktop when no app is selected. F10 stops and finalises the MP4.
+- FFmpeg logs are saved beside the recording when a capture fails.
+- 30 FPS / 60 FPS controls, cursor toggle, and offline Lanczos resize after capture.
+- GitHub Actions stages the recorder and FFmpeg files directly into one artifact. GitHub downloads artifacts as a ZIP, but there is no extra ZIP nested inside.
 
-## Important limitations
-This is an early prototype, not yet a low-overhead production recorder:
-- Video capture uses FFmpeg `gdigrab`, not the more efficient Windows Graphics Capture API.
-- Encoding currently uses CPU x264 ultrafast; Intel Quick Sync is not wired in.
-- Stopping currently terminates the FFmpeg process; a graceful stop/finalization path still needs work.
-- Upscaling changes dimensions but cannot recreate detail absent from the original recording.
-- Desktop audio loopback is not active yet.
+## Known limitations
+- Capture currently uses FFmpeg gdigrab and CPU x264 ultrafast. It is a compatibility implementation, not OBS-level Windows Graphics Capture.
+- Desktop audio loopback, microphone input, Quick Sync hardware encoding, custom-editable hotkeys, and live preview are not implemented.
+- Some protected or exclusive-fullscreen app windows may not expose a normal window title. Desktop capture remains available regardless of app detection.
+- No zero-FPS-loss guarantee is possible; the capture and CPU encoder consume system resources.
+- Lanczos resize changes output dimensions but cannot recreate missing source detail.
 
-Performance depends on the game, capture method, resolution, and encoder. No zero-FPS-loss guarantee is possible.
+## Install
+Download the LiteRecorder-Windows-x64 artifact from the latest successful run in the Actions tab. Extract it once and run litecapture.exe. Keep the FFmpeg files in the same folder. Rust is not required on your PC.
 
-## Build
-The GitHub Actions workflow builds on a hosted Windows runner. It installs Rust and FFmpeg there, builds the app, and publishes a ZIP artifact containing the app executable and FFmpeg executable. You do not need to install Rust or FFmpeg on your own PC to download and run that artifact.
-
-The first workflow run starts automatically after this commit. Open the repository's **Actions** tab, select **Build Windows app**, and download the artifact from the completed run.
-
-## Local development
-Requires Rust stable and FFmpeg on PATH. Run `cargo run --release`.
+## Build locally
+Requires Rust stable and FFmpeg on PATH. Run cargo run --release.
