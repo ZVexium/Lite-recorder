@@ -13,13 +13,16 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq)]
-enum CaptureMode { GameWindow, Desktop }
+enum Page { Home, Sources, Recording, Files, Settings, Keybinds }
+
+#[derive(Clone)]
+struct RunningApp { title: String, process: String, pid: u32 }
 
 struct LiteCapture {
-    mode: CaptureMode,
-    window_title: String,
+    page: Page,
+    apps: Vec<RunningApp>,
+    selected: Option<usize>,
     fps: u32,
-    audio: bool,
     output_dir: PathBuf,
     ffmpeg: String,
     status: String,
@@ -29,6 +32,9 @@ struct LiteCapture {
     f9_id: u32,
     f10_id: u32,
     last_file: Option<PathBuf>,
+    files: Vec<PathBuf>,
+    audio_enabled: bool,
+    show_cursor: bool,
 }
 
 impl LiteCapture {
@@ -37,34 +43,79 @@ impl LiteCapture {
         let mut manager = None;
         let mut f9_id = 0;
         let mut f10_id = 0;
-
         if let Ok(m) = GlobalHotKeyManager::new() {
             let f9 = HotKey::new(None, Code::F9);
             let f10 = HotKey::new(None, Code::F10);
             f9_id = f9.id();
             f10_id = f10.id();
             if m.register(f9).is_ok() && m.register(f10).is_ok() {
-                GlobalHotKeyEvent::set_event_handler(Some(move |event| {
-                    let _ = tx.send(event);
-                }));
+                GlobalHotKeyEvent::set_event_handler(Some(move |event| { let _ = tx.send(event); }));
                 manager = Some(m);
             }
         }
 
-        Self {
-            mode: CaptureMode::GameWindow,
-            window_title: String::new(),
-            fps: 30,
-            audio: false,
-            output_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            ffmpeg: "ffmpeg.exe".into(),
-            status: "Ready. Select a capture mode and output folder.".into(),
+        let base = std::env::current_exe().ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let ffmpeg = base.join("ffmpeg.exe");
+        let mut app = Self {
+            page: Page::Home,
+            apps: Vec::new(),
+            selected: None,
+            fps: 60,
+            output_dir: base.join("Recordings"),
+            ffmpeg: if ffmpeg.exists() { ffmpeg.to_string_lossy().into_owned() } else { "ffmpeg.exe".into() },
+            status: "Ready — choose an app or capture the desktop.".into(),
             recording: None,
             hotkeys: Some(rx),
             _hotkey_manager: manager,
             f9_id, f10_id,
             last_file: None,
+            files: Vec::new(),
+            audio_enabled: false,
+            show_cursor: true,
+        };
+        let _ = std::fs::create_dir_all(&app.output_dir);
+        app.refresh_apps();
+        app.refresh_files();
+        app
+    }
+
+    fn refresh_apps(&mut self) {
+        let script = r#"Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -ne '' } | Select-Object ProcessName,Id,MainWindowTitle | ConvertTo-Json -Compress"#;
+        let result = Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .stdout(Stdio::piped()).stderr(Stdio::null()).output();
+        let mut found = Vec::new();
+        if let Ok(output) = result {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                let entries = value.as_array().cloned().unwrap_or_else(|| {
+                    if value.is_object() { vec![value] } else { Vec::new() }
+                });
+                for item in entries {
+                    let title = item.get("MainWindowTitle").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    if title.is_empty() { continue; }
+                    let process = item.get("ProcessName").and_then(|v| v.as_str()).unwrap_or("Application").to_string();
+                    let pid = item.get("Id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    found.push(RunningApp { title, process, pid });
+                }
+            }
         }
+        found.sort_by(|a,b| a.process.to_lowercase().cmp(&b.process.to_lowercase()));
+        found.dedup_by(|a,b| a.pid == b.pid);
+        self.apps = found;
+        if self.selected.map(|i| i >= self.apps.len()).unwrap_or(true) {
+            self.selected = if self.apps.is_empty() { None } else { Some(0) };
+        }
+        self.status = format!("Found {} visible app window(s).", self.apps.len());
+    }
+
+    fn refresh_files(&mut self) {
+        self.files = std::fs::read_dir(&self.output_dir).ok().into_iter().flatten()
+            .filter_map(Result::ok).map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("mp4")).unwrap_or(false))
+            .collect();
+        self.files.sort_by(|a,b| b.file_name().cmp(&a.file_name()));
     }
 
     fn output_file(&self) -> PathBuf {
@@ -72,42 +123,37 @@ impl LiteCapture {
         self.output_dir.join(format!("LiteRecorder_{stamp}.mp4"))
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, desktop: bool) {
         if self.recording.is_some() { return; }
-        let target = match self.mode {
-            CaptureMode::Desktop => "desktop".to_string(),
-            CaptureMode::GameWindow => {
-                let title = self.window_title.trim();
-                if title.is_empty() {
-                    self.status = "Enter the exact game window title first.".into();
-                    return;
-                }
-                format!("title={title}")
-            }
-        };
+        let target = if desktop {
+            "desktop".to_string()
+        } else if let Some(i) = self.selected {
+            self.apps.get(i).map(|a| format!("title={}", a.title)).unwrap_or_default()
+        } else { String::new() };
+        if target.is_empty() {
+            self.status = "Select a running app in Sources first.".into();
+            self.page = Page::Sources;
+            return;
+        }
+        let _ = std::fs::create_dir_all(&self.output_dir);
         let output = self.output_file();
         let mut cmd = Command::new(&self.ffmpeg);
-        cmd.args([
-            "-hide_banner", "-y", "-f", "gdigrab",
+        cmd.args(["-hide_banner", "-y", "-f", "gdigrab",
             "-framerate", if self.fps == 60 { "60" } else { "30" },
-            "-draw_mouse", "1", "-i", &target,
-            "-an", "-c:v", "libx264", "-preset", "ultrafast",
-            "-tune", "zerolatency", "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-        ]);
+            "-draw_mouse", if self.show_cursor { "1" } else { "0" },
+            "-i", &target, "-an", "-c:v", "libx264", "-preset", "ultrafast",
+            "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
         cmd.arg(&output).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-
         match cmd.spawn() {
             Ok(child) => {
-                self.last_file = Some(output);
+                self.last_file = Some(output.clone());
                 self.recording = Some(child);
-                self.status = if self.audio {
-                    "Recording video only. Desktop audio is not implemented in this prototype.".into()
-                } else {
-                    "Recording video. F9 toggles; F10 stops.".into()
-                };
+                self.status = if self.audio_enabled {
+                    "Recording video. Desktop audio is not available in this build.".into()
+                } else { "Recording started.".into() };
+                self.page = Page::Recording;
             }
-            Err(e) => self.status = format!("Could not launch FFmpeg: {e}. Check the FFmpeg path."),
+            Err(e) => self.status = format!("Could not start FFmpeg: {e}"),
         }
     }
 
@@ -115,36 +161,26 @@ impl LiteCapture {
         if let Some(mut child) = self.recording.take() {
             let _ = child.kill();
             let _ = child.wait();
-            self.status = match &self.last_file {
-                Some(p) => format!("Stopped. File: {}", p.display()),
-                None => "Stopped.".into(),
-            };
+            self.status = "Recording process stopped. Check the file before relying on it; graceful finalisation is still being improved.".into();
+            self.refresh_files();
         }
     }
 
-    fn upscale(&mut self, width: u32, height: u32) {
-        let Some(input) = self.last_file.clone() else {
-            self.status = "Record a video first, then upscale it.".into();
-            return;
-        };
-        if !input.exists() {
-            self.status = "The last recording file was not found.".into();
-            return;
-        }
+    fn resize_last(&mut self, width: u32, height: u32) {
+        let Some(input) = self.last_file.clone() else { self.status = "Record a video first.".into(); return; };
+        if !input.exists() { self.status = "Recording file not found.".into(); return; }
         let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("recording");
         let output = input.with_file_name(format!("{stem}_{width}x{height}.mp4"));
         let filter = format!("scale={width}:{height}:flags=lanczos");
-        let result = Command::new(&self.ffmpeg)
-            .args(["-hide_banner", "-y", "-i"])
-            .arg(&input)
-            .args(["-vf", &filter, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-c:a", "copy"])
-            .arg(&output)
-            .stdout(Stdio::null()).stderr(Stdio::null()).status();
-        self.status = match result {
-            Ok(s) if s.success() => format!("Resize complete: {}", output.display()),
-            Ok(_) => "Resize failed. Check FFmpeg and the source file.".into(),
-            Err(e) => format!("Could not run FFmpeg: {e}"),
-        };
+        let result = Command::new(&self.ffmpeg).args(["-hide_banner","-y","-i"])
+            .arg(&input).args(["-vf",&filter,"-c:v","libx264","-preset","ultrafast","-crf","18"])
+            .arg(&output).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        self.status = match result { Ok(s) if s.success() => format!("Created {}", output.display()), _ => "Resize failed.".into() };
+        self.refresh_files();
+    }
+
+    fn nav_button(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str) -> bool {
+        ui.selectable_label(selected, format!("{icon}   {label}")).clicked()
     }
 }
 
@@ -160,85 +196,191 @@ impl eframe::App for LiteCapture {
                 }
             }
         }
-        if toggle {
-            if self.recording.is_some() { self.stop(); } else { self.start(); }
-        }
+        if toggle { if self.recording.is_some() { self.stop(); } else { self.start(false); } }
         if stop_now { self.stop(); }
-
         if let Some(child) = self.recording.as_mut() {
-            if let Ok(Some(_)) = child.try_wait() {
-                self.recording = None;
-                self.status = "Recording process ended.".into();
-            }
+            if let Ok(Some(_)) = child.try_wait() { self.recording = None; self.status = "Recording process ended.".into(); self.refresh_files(); }
         }
+
+        egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("◉ LITE RECORDER");
+                ui.separator();
+                if self.recording.is_some() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, "● RECORDING");
+                } else { ui.label("Ready"); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label("Windows • Desktop capture");
+                });
+            });
+        });
+
+        egui::SidePanel::left("sidebar").exact_width(174.0).show(ctx, |ui| {
+            ui.add_space(12.0);
+            ui.label("WORKSPACE");
+            ui.add_space(6.0);
+            for (page, icon, name) in [
+                (Page::Home,"⌂","Home"),(Page::Sources,"▣","Sources"),
+                (Page::Recording,"◉","Recording"),(Page::Files,"▤","Recordings"),
+            ] {
+                if Self::nav_button(ui, self.page == page, icon, name) { self.page = page; }
+            }
+            ui.add_space(18.0);
+            ui.label("PREFERENCES");
+            if Self::nav_button(ui,self.page==Page::Settings,"⚙","Settings") { self.page=Page::Settings; }
+            if Self::nav_button(ui,self.page==Page::Keybinds,"⌨","Keybinds") { self.page=Page::Keybinds; }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                ui.separator();
+                ui.small("Lite Recorder • Early build");
+                ui.small("F9  Start / stop");
+                ui.small("F10  Stop");
+            });
+        });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Lite Recorder");
-            ui.label("Lightweight Windows recorder • Rust frontend");
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.mode, CaptureMode::GameWindow, "Game Capture");
-                ui.selectable_value(&mut self.mode, CaptureMode::Desktop, "Desktop Capture");
-            });
-            if self.mode == CaptureMode::GameWindow {
-                ui.label("Game window title (exact title):");
-                ui.text_edit_singleline(&mut self.window_title);
-            } else {
-                ui.label("Captures the primary desktop display.");
-            }
-            ui.horizontal(|ui| {
-                ui.label("Frame rate:");
-                ui.selectable_value(&mut self.fps, 30, "30 FPS");
-                ui.selectable_value(&mut self.fps, 60, "60 FPS");
-            });
-            ui.checkbox(&mut self.audio, "Record desktop audio (WASAPI loopback)");
-            if self.audio {
-                ui.colored_label(egui::Color32::YELLOW,
-                    "Not active yet. This prototype records video only; no microphone is captured.");
-            }
-            ui.horizontal(|ui| {
-                ui.label("FFmpeg executable:");
-                ui.text_edit_singleline(&mut self.ffmpeg);
-            });
-            ui.horizontal(|ui| {
-                ui.label(format!("Output: {}", self.output_dir.display()));
-                if ui.button("Choose folder").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        self.output_dir = path;
-                    }
+            match self.page {
+                Page::Home => {
+                    ui.heading("Home");
+                    ui.label("Your recording workspace");
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label("RECORDING STATUS");
+                            ui.heading(if self.recording.is_some() { "Recording" } else { "Ready to record" });
+                            ui.label(&self.status);
+                            ui.add_space(8.0);
+                            if self.recording.is_some() {
+                                if ui.button("■  Stop recording").clicked() { self.stop(); }
+                            } else {
+                                if ui.button("●  Start desktop recording").clicked() { self.start(true); }
+                                if ui.button("Choose an app to record").clicked() { self.page=Page::Sources; }
+                            }
+                        });
+                    });
+                    ui.add_space(24.0);
+                    ui.heading("Quick actions");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("＋ Refresh app list").clicked() { self.refresh_apps(); }
+                        if ui.button("Open recordings").clicked() { self.page=Page::Files; self.refresh_files(); }
+                        if ui.button("Recording settings").clicked() { self.page=Page::Settings; }
+                    });
+                    ui.add_space(18.0);
+                    ui.label(format!("Detected app windows: {}", self.apps.len()));
+                    ui.label(format!("Saved recordings: {}", self.files.len()));
                 }
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                let active = self.recording.is_some();
-                if ui.add_enabled(!active, egui::Button::new("Start recording (F9)")).clicked() { self.start(); }
-                if ui.add_enabled(active, egui::Button::new("Stop recording (F10)")).clicked() { self.stop(); }
-            });
-            ui.label("F9 = start/stop toggle • F10 = stop");
-            ui.separator();
-            ui.label("Offline resize after recording (does not affect gameplay):");
-            ui.horizontal(|ui| {
-                if ui.button("1080p").clicked() { self.upscale(1920, 1080); }
-                if ui.button("1440p").clicked() { self.upscale(2560, 1440); }
-                if ui.button("4K").clicked() { self.upscale(3840, 2160); }
-            });
-            ui.small("Lanczos resizing increases dimensions; it cannot restore detail missing from the source.");
-            ui.separator();
-            ui.label(format!("Status: {}", self.status));
-            if self.recording.is_some() {
-                ui.colored_label(egui::Color32::LIGHT_GREEN, "● RECORDING");
+                Page::Sources => {
+                    ui.heading("Sources");
+                    ui.label("Choose an open application window. No manual app title required.");
+                    ui.horizontal(|ui| {
+                        if ui.button("↻ Refresh running apps").clicked() { self.refresh_apps(); }
+                        if ui.button("Capture entire desktop").clicked() { self.start(true); }
+                    });
+                    ui.add_space(12.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for (i, app) in self.apps.iter().enumerate() {
+                            let selected = self.selected == Some(i);
+                            let text = format!("▣  {}     {}   •   PID {}", app.process, app.title, app.pid);
+                            if ui.selectable_label(selected, text).clicked() { self.selected=Some(i); }
+                        }
+                    });
+                    ui.add_space(12.0);
+                    if let Some(i)=self.selected {
+                        if let Some(app)=self.apps.get(i) {
+                            ui.label(format!("Selected: {} — {}",app.process,app.title));
+                            if ui.button("●  Record selected app").clicked() { self.start(false); }
+                        }
+                    } else { ui.label("No visible application windows detected. Refresh after opening a game or app."); }
+                }
+                Page::Recording => {
+                    ui.heading("Recording");
+                    ui.label("Control your current capture");
+                    ui.add_space(18.0);
+                    if self.recording.is_some() {
+                        ui.colored_label(egui::Color32::LIGHT_RED,"● RECORDING IN PROGRESS");
+                        if ui.button("■  Stop recording  (F10)").clicked() { self.stop(); }
+                    } else {
+                        ui.label("Nothing is recording right now.");
+                        if ui.button("Select an app").clicked() { self.page=Page::Sources; }
+                    }
+                    ui.separator();
+                    ui.label("F9 — Start / stop   •   F10 — Stop");
+                    ui.label(&self.status);
+                    ui.add_space(16.0);
+                    ui.heading("Post-processing");
+                    ui.horizontal(|ui| {
+                        if ui.button("Resize to 1080p").clicked() { self.resize_last(1920,1080); }
+                        if ui.button("Resize to 1440p").clicked() { self.resize_last(2560,1440); }
+                        if ui.button("Resize to 4K").clicked() { self.resize_last(3840,2160); }
+                    });
+                    ui.small("Lanczos resizing changes dimensions; it cannot recreate detail missing from the source.");
+                }
+                Page::Files => {
+                    ui.heading("Recordings");
+                    ui.horizontal(|ui| {
+                        ui.label(self.output_dir.display().to_string());
+                        if ui.button("Change folder").clicked() {
+                            if let Some(p)=rfd::FileDialog::new().pick_folder() { self.output_dir=p; self.refresh_files(); }
+                        }
+                        if ui.button("Refresh").clicked() { self.refresh_files(); }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().show(ui,|ui| {
+                        for path in &self.files {
+                            ui.horizontal(|ui| {
+                                ui.label("▤");
+                                ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+                                if ui.button("Show in folder").clicked() {
+                                    let _=Command::new("explorer.exe").arg("/select,").arg(path).spawn();
+                                }
+                            });
+                        }
+                    });
+                    if self.files.is_empty() { ui.label("No MP4 recordings found in this folder yet."); }
+                }
+                Page::Settings => {
+                    ui.heading("Settings");
+                    ui.label("Capture");
+                    ui.horizontal(|ui| {
+                        ui.label("Frame rate");
+                        ui.selectable_value(&mut self.fps,30,"30 FPS");
+                        ui.selectable_value(&mut self.fps,60,"60 FPS");
+                    });
+                    ui.checkbox(&mut self.show_cursor,"Capture mouse cursor");
+                    ui.checkbox(&mut self.audio_enabled,"Record desktop audio (not implemented yet)");
+                    ui.separator();
+                    ui.label("Output");
+                    ui.horizontal(|ui| {
+                        ui.label(self.output_dir.display().to_string());
+                        if ui.button("Browse…").clicked() {
+                            if let Some(p)=rfd::FileDialog::new().pick_folder() { self.output_dir=p; let _=std::fs::create_dir_all(&self.output_dir); self.refresh_files(); }
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Encoder: CPU x264 ultrafast (prototype)");
+                    ui.label("Capture backend: FFmpeg gdigrab (prototype)");
+                    ui.label("Hardware encoding and Windows Graphics Capture are planned improvements.");
+                }
+                Page::Keybinds => {
+                    ui.heading("Keybinds");
+                    ui.label("Global shortcuts");
+                    ui.separator();
+                    ui.horizontal(|ui| { ui.label("Start / Stop toggle"); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.strong("F9");}); });
+                    ui.horizontal(|ui| { ui.label("Stop recording"); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.strong("F10");}); });
+                    ui.separator();
+                    ui.label("These shortcuts are fixed in this prototype. Custom shortcut editing is not wired yet.");
+                }
             }
         });
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
     }
 }
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([620.0, 560.0])
-            .with_min_inner_size([560.0, 500.0]),
+            .with_inner_size([1000.0,700.0])
+            .with_min_inner_size([820.0,580.0]),
         ..Default::default()
     };
-    eframe::run_native("Lite Recorder", options, Box::new(|_cc| Ok(Box::new(LiteCapture::new()))))
+    eframe::run_native("Lite Recorder",options,Box::new(|_cc|Ok(Box::new(LiteCapture::new()))))
 }
