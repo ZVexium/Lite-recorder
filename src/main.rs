@@ -890,14 +890,24 @@ Write-Output $exe.FullName
     fn check_export(&mut self) {
         let result = self.export_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(result) = result {
+            let was_ai_export = self.ai_install_status.starts_with("AI upscaling with ");
             self.export_rx = None;
             self.export_running = false;
             match result {
                 Ok(path) => {
                     self.last_file = Some(path.clone());
-                    self.status = format!("Finished and saved: {}", path.file_name().unwrap_or_default().to_string_lossy());
+                    let filename = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.status = format!("Finished and saved: {filename}");
+                    if was_ai_export {
+                        self.ai_install_status = format!("AI upscale complete: {filename}");
+                    }
                 }
-                Err(error) => self.status = error,
+                Err(error) => {
+                    if was_ai_export {
+                        self.ai_install_status = format!("AI upscale failed: {error}");
+                    }
+                    self.status = error;
+                }
             }
             self.refresh_files();
         }
