@@ -368,7 +368,7 @@ Write-Output $exe.FullName
         // Use a general-purpose 4x Real-ESRGAN model, then RIFE v4.26
         // for temporal interpolation. The two GPU-heavy passes are sequential.
         let model_label = "RealESRGAN-Plus-4x + RIFE-v4.26";
-        let capture_fps = self.fps.max(1);
+        let capture_fps = if self.actual_capture_fps > 0 { self.actual_capture_fps } else { self.fps }.max(1);
         let target_fps = self.export_fps.max(1);
         let rife_multiplier = if target_fps >= capture_fps.saturating_mul(3) { 4u32 } else { 2u32 };
         let run_rife = target_fps > capture_fps;
