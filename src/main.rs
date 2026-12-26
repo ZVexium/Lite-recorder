@@ -340,12 +340,71 @@ impl LiteCapture {
             let callback = control.callback();
             let finalize_result = callback.lock().finish_encoder();
             let stop_result = control.stop();
-            self.status = match (finalize_result, stop_result) {
-                (Ok(()), Ok(())) => "Recording saved and MP4 finalised.".into(),
-                (Err(e), _) => format!("Video finalisation failed: {e}"),
-                (_, Err(e)) => format!("Capture stop reported an error: {e}"),
-            };
+            self.capture_frames = None;
             self.refresh_files();
+
+            match (finalize_result, stop_result) {
+                (Ok(()), Ok(())) => {
+                    if let Some(input) = self.last_file.clone().filter(|p| p.exists()) {
+                        if !self.export_running {
+                            let ffmpeg = self.ffmpeg.clone();
+                            let (tx, rx) = mpsc::channel();
+                            self.export_rx = Some(rx);
+                            self.export_running = true;
+                            self.status = "Finalising MP4 and preparing faster playback…".into();
+                            thread::spawn(move || {
+                                let temp = input.with_file_name(format!(
+                                    "{}_faststart.mp4",
+                                    input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording")
+                                ));
+                                let result = Command::new(&ffmpeg)
+                                    .creation_flags(0x08000000)
+                                    .args(["-hide_banner", "-y", "-i"])
+                                    .arg(&input)
+                                    .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
+                                    .arg(&temp)
+                                    .output();
+
+                                let outcome = match result {
+                                    Ok(output) if output.status.success() => {
+                                        let backup = input.with_file_name(format!(
+                                            "{}_before_faststart.mp4",
+                                            input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording")
+                                        ));
+                                        let _ = std::fs::remove_file(&backup);
+                                        match std::fs::rename(&input, &backup) {
+                                            Ok(()) => match std::fs::rename(&temp, &input) {
+                                                Ok(()) => {
+                                                    let _ = std::fs::remove_file(backup);
+                                                    Ok(input.clone())
+                                                }
+                                                Err(e) => {
+                                                    let _ = std::fs::rename(&backup, &input);
+                                                    Err(format!("Playback optimisation couldn't replace the MP4: {e}"))
+                                                }
+                                            },
+                                            Err(e) => Err(format!("Playback optimisation couldn't swap files: {e}")),
+                                        }
+                                    }
+                                    Ok(output) => {
+                                        let _ = std::fs::remove_file(&temp);
+                                        let detail = String::from_utf8_lossy(&output.stderr);
+                                        Err(format!("Recording is saved, but playback optimisation failed: {}", detail.lines().last().unwrap_or("FFmpeg error")))
+                                    }
+                                    Err(e) => Err(format!("Recording is saved; playback optimisation couldn't start: {e}")),
+                                };
+                                let _ = tx.send(outcome);
+                            });
+                        } else {
+                            self.status = "Recording saved and MP4 finalised.".into();
+                        }
+                    } else {
+                        self.status = "Recording saved, but the output file was not found.".into();
+                    }
+                }
+                (Err(e), _) => self.status = format!("Video finalisation failed: {e}"),
+                (_, Err(e)) => self.status = format!("Capture stop reported an error: {e}"),
+            }
         }
     }
 
@@ -377,6 +436,8 @@ impl LiteCapture {
             let scale = format!("scale={width}:{height}:flags=lanczos");
             let filter = if output_fps > source_fps {
                 format!("{scale},minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1")
+            } else if output_fps < source_fps {
+                format!("{scale},fps={output_fps}")
             } else {
                 scale
             };
@@ -398,6 +459,7 @@ impl LiteCapture {
             } else {
                 None
             };
+            let software_codec = if width >= 3840 { "libx265" } else { "libx264" };
 
             let run_export = |codec: &str, qsv: bool, destination: &PathBuf| {
                 let mut command = Command::new(&ffmpeg);
@@ -408,8 +470,13 @@ impl LiteCapture {
 
                 if qsv {
                     command.args(["-preset", "veryfast", "-global_quality", "25"]);
+                } else if width >= 3840 {
+                    command.args(["-preset", "ultrafast", "-crf", "28", "-threads", "2"]);
                 } else {
                     command.args(["-preset", "ultrafast", "-crf", "21"]);
+                }
+                if width >= 7680 || output_fps >= 240 {
+                    command.args(["-filter_threads", "2"]);
                 }
 
                 command.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
@@ -428,15 +495,15 @@ impl LiteCapture {
                     }
                     _ => {
                         let _ = std::fs::remove_file(&temporary);
-                        match run_export("libx264", false, &output) {
+                        match run_export(software_codec, false, &output) {
                             Ok(status) if status.success() => Ok(output.clone()),
-                            Ok(status) => Err(format!("Hardware export and CPU fallback both failed ({status}).")),
+                            Ok(status) => Err(format!("Hardware export and software fallback both failed ({status}).")),
                             Err(e) => Err(format!("Could not launch FFmpeg: {e}")),
                         }
                     }
                 }
             } else {
-                match run_export("libx264", false, &output) {
+                match run_export(software_codec, false, &output) {
                     Ok(status) if status.success() => Ok(output.clone()),
                     Ok(status) => Err(format!("FFmpeg export failed ({status}).")),
                     Err(e) => Err(format!("Could not launch FFmpeg: {e}")),
@@ -756,7 +823,9 @@ impl eframe::App for LiteCapture {
                             if self.recording.is_some() {
                                 ui.colored_label(egui::Color32::from_rgb(255, 106, 125), "●  CAPTURE ACTIVE");
                                 ui.heading("Your recording is running");
-                                ui.label("Press Stop and save to finalise the MP4.");
+                                ui.label(format!("Measured capture: {} FPS  •  Target: {} FPS",
+                                    self.actual_capture_fps, self.fps));
+                                ui.label("Measured FPS counts frames delivered to the encoder, not the game's internal FPS.");
                                 if ui.add_sized([220.0, 42.0], egui::Button::new("■  Stop and save")).clicked() { self.stop(); }
                             } else {
                                 ui.colored_label(egui::Color32::from_rgb(91, 204, 154), "●  READY");
@@ -771,14 +840,30 @@ impl eframe::App for LiteCapture {
                             ui.label(&self.status);
                         });
                     ui.add_space(18.0);
-                    ui.heading("Post-processing");
-                    ui.label("Resize a completed recording after capture. This does not run while you record.");
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("1080p").clicked() { self.resize_last(1920,1080); }
-                        if ui.button("1440p").clicked() { self.resize_last(2560,1440); }
-                        if ui.button("4K").clicked() { self.resize_last(3840,2160); }
+                    ui.heading("Offline video enhancement");
+                    ui.label("Exports run after recording and can take a long time. They do not improve the original capture or its missing detail.");
+                    ui.horizontal(|ui| {
+                        ui.label("Export frame rate");
+                        egui::ComboBox::from_id_source("export_fps")
+                            .selected_text(format!("{} FPS", self.export_fps))
+                            .show_ui(ui, |ui| {
+                                for value in [60u32, 120, 144, 165, 240] {
+                                    ui.selectable_value(&mut self.export_fps, value, format!("{value} FPS"));
+                                }
+                            });
                     });
-                    ui.small("Lanczos resizing changes dimensions; it cannot recreate detail missing from the source.");
+                    ui.label("Rates above the recording FPS use motion-compensated interpolation: extra frames are generated estimates, not frames originally captured from the game.");
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!self.export_running && self.recording.is_none(), egui::Button::new("1080p")).clicked() { self.resize_last(1920,1080); }
+                        if ui.add_enabled(!self.export_running && self.recording.is_none(), egui::Button::new("1440p")).clicked() { self.resize_last(2560,1440); }
+                        if ui.add_enabled(!self.export_running && self.recording.is_none(), egui::Button::new("4K")).clicked() { self.resize_last(3840,2160); }
+                        if ui.add_enabled(!self.export_running && self.recording.is_none(), egui::Button::new("8K • 7680×4320")).clicked() { self.resize_last(7680,4320); }
+                    });
+                    if self.export_running {
+                        ui.colored_label(egui::Color32::from_rgb(255, 194, 92), "Export / playback optimisation is running in the background…");
+                    }
+                    ui.small("Lanczos resizing increases pixel dimensions but cannot restore detail absent from the source. 8K at 240 FPS is extremely demanding and may take a very long time on an integrated-GPU laptop.");
                 }
                 Page::Files => {
                     ui.label(egui::RichText::new("VIDEO LIBRARY").small().strong()
@@ -826,9 +911,11 @@ impl eframe::App for LiteCapture {
                             ui.label("Frame rate");
                             ui.selectable_value(&mut self.fps, 30, "30 FPS");
                             ui.selectable_value(&mut self.fps, 60, "60 FPS");
+                            ui.selectable_value(&mut self.fps, 120, "120 FPS");
                         });
-                        ui.checkbox(&mut self.show_cursor, "Capture mouse cursor");
+                        ui.checkbox(&mut self.show_cursor, "Capture mouse cursor (off by default to avoid cursor flicker)");
                         ui.add_enabled(false, egui::Checkbox::new(&mut self.audio_enabled, "Desktop audio loopback (coming soon)"));
+                        ui.label("Capture FPS is a target; the measured rate depends on the game's frame updates, display, and encoder.");
                     });
                     ui.add_space(12.0);
                     egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
