@@ -365,112 +365,160 @@ Write-Output $exe.FullName
         };
         self.video2x_path = Some(engine.clone());
 
-        // Video2X 6.4.0 model set. RIFE is a temporal frame-interpolation
-        // processor, while RealESRGAN and RealCUGAN are spatial upscalers.
-        let (processor, model_args, model_label): (&str, Vec<&str>, &str) = match self.ai_model {
-            0 => ("realesrgan", vec!["-s", "4", "--realesrgan-model", "realesrgan-plus"], "RealESRGAN-Plus-4x"),
-            1 => ("realesrgan", vec!["-s", "4", "--realesrgan-model", "realesrgan-plus-anime"], "RealESRGAN-Plus-Anime-4x"),
-            2 => ("realesrgan", vec!["-s", "4", "--realesrgan-model", "realesr-animevideov3"], "RealESRGAN-AnimeVideo-v3-4x"),
-            3 => ("realcugan", vec!["-s", "2", "-n", "0", "--realcugan-model", "models-se"], "RealCUGAN-SE-2x"),
-            4 => ("realcugan", vec!["-s", "2", "-n", "0", "--realcugan-model", "models-pro"], "RealCUGAN-Pro-2x"),
-            5 => ("realcugan", vec!["-s", "2", "-n", "0", "--realcugan-model", "models-nose"], "RealCUGAN-Nose-2x"),
-            6 => ("rife", vec!["-m", "2", "--rife-model", "rife-v4.26"], "RIFE-v4.26"),
-            7 => ("rife", vec!["-m", "2", "--rife-model", "rife-v4.25"], "RIFE-v4.25"),
-            _ => ("rife", vec!["-m", "2", "--rife-model", "rife-v4.6"], "RIFE-v4.6"),
-        };
+        // Use a general-purpose 4x Real-ESRGAN model, then RIFE v4.26
+        // for temporal interpolation. The two GPU-heavy passes are sequential.
+        let model_label = "RealESRGAN-Plus-4x + RIFE-v4.26";
+        let capture_fps = self.fps.max(1);
+        let target_fps = self.export_fps.max(1);
+        let rife_multiplier = if target_fps >= capture_fps.saturating_mul(3) { 4u32 } else { 2u32 };
+        let run_rife = target_fps > capture_fps;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let stem = input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording");
-        let working = input.with_file_name(format!("{stem}_AI_work_{stamp}.mp4"));
+        let upscaled = input.with_file_name(format!("{stem}_AI_upscaled_{stamp}.mp4"));
+        let interpolated = input.with_file_name(format!("{stem}_AI_interpolated_{stamp}.mp4"));
         let output = if self.final_height > 0 {
-            input.with_file_name(format!("{stem}_{model_label}_{}p_{stamp}.mp4", self.final_height))
+            input.with_file_name(format!("{stem}_AI_{}p_{}fps_{stamp}.mp4", self.final_height, target_fps))
         } else {
-            input.with_file_name(format!("{stem}_{model_label}_{stamp}.mp4"))
+            input.with_file_name(format!("{stem}_AI_{}fps_{stamp}.mp4", target_fps))
         };
         let final_height = self.final_height;
         let ffmpeg = self.ffmpeg.clone();
         let (tx, rx) = mpsc::channel();
         self.export_rx = Some(rx);
         self.export_running = true;
-        self.ai_install_status = format!("AI upscaling with {model_label}… this is an offline export.");
+        self.ai_install_status = format!("Stage 1/2: Real-ESRGAN 4× upscaling; Stage 2/2: {} RIFE interpolation…", if run_rife { format!("RIFE {rife_multiplier}× → {target_fps} FPS") } else { "RIFE skipped (target FPS is not above capture FPS)".to_string() });
 
         thread::spawn(move || {
             let engine_dir = engine.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let video2x = Command::new(&engine)
+
+            // Pass 1: spatial detail enhancement. Real-ESRGAN Plus is the
+            // general-purpose choice for game footage (not the anime model).
+            let upscale = Command::new(&engine)
                 .args(["--no-progress", "-i"])
                 .arg(&input)
                 .arg("-o")
-                .arg(&working)
-                .args(["-p", processor])
-                .args(model_args)
+                .arg(&upscaled)
                 .args([
+                    "-p", "realesrgan",
+                    "-s", "4",
+                    "--realesrgan-model", "realesrgan-plus",
                     "--thread-count", "2",
                     "-c", "libx264",
                     "-e", "preset=ultrafast",
-                    "-e", "crf=22",
+                    "-e", "crf=20",
                 ])
                 .current_dir(engine_dir)
                 .output();
 
-            let video2x_output = match video2x {
-                Ok(output) if output.status.success() && working.is_file() => output,
-                Ok(output) => {
-                    let _ = std::fs::remove_file(&working);
-                    let detail = String::from_utf8_lossy(&output.stderr);
-                    let stdout = String::from_utf8_lossy(&output.stdout);
+            match upscale {
+                Ok(result) if result.status.success() && upscaled.is_file() => {}
+                Ok(result) => {
+                    let _ = std::fs::remove_file(&upscaled);
+                    let detail = String::from_utf8_lossy(&result.stderr);
+                    let stdout = String::from_utf8_lossy(&result.stdout);
                     let line = detail.lines().last()
                         .or_else(|| stdout.lines().last())
-                        .unwrap_or("Video2X failed; check Vulkan support and available memory.");
+                        .unwrap_or("Real-ESRGAN failed; check Vulkan support and available memory.");
                     let _ = tx.send(Err(format!("AI upscaling failed: {line}")));
                     return;
                 }
                 Err(e) => {
-                    let _ = tx.send(Err(format!("Could not start Video2X: {e}")));
+                    let _ = tx.send(Err(format!("Could not start Real-ESRGAN: {e}")));
                     return;
                 }
-            };
-            let _ = video2x_output;
+            }
 
-            let outcome = if final_height > 0 {
-                let filter = format!("scale=-2:{final_height}:flags=lanczos");
-                let encode = Command::new(&ffmpeg)
-                    .creation_flags(0x08000000)
-                    .args(["-hide_banner", "-y", "-i"])
-                    .arg(&working)
+            // Pass 2: temporal interpolation. RIFE runs only when the
+            // requested export rate exceeds the configured capture rate.
+            let stage_input = if run_rife {
+                let rife = Command::new(&engine)
+                    .args(["--no-progress", "-i"])
+                    .arg(&upscaled)
+                    .arg("-o")
+                    .arg(&interpolated)
                     .args([
-                        "-map", "0:v:0",
-                        "-map", "0:a?",
-                        "-vf", &filter,
-                        "-fps_mode", "passthrough",
-                        "-c:v", "libx264",
-                        "-preset", "ultrafast",
-                        "-crf", "22",
-                        "-threads", "2",
-                        "-c:a", "copy",
-                        "-movflags", "+faststart",
+                        "-p", "rife",
+                        "--rife-model", "rife-v4.26",
+                        "-m",
                     ])
-                    .arg(&output)
+                    .arg(rife_multiplier.to_string())
+                    .args([
+                        "--thread-count", "2",
+                        "-c", "libx264",
+                        "-e", "preset=ultrafast",
+                        "-e", "crf=20",
+                    ])
+                    .current_dir(engine_dir)
                     .output();
-                match encode {
-                    Ok(result) if result.status.success() && output.is_file() => {
-                        let _ = std::fs::remove_file(&working);
-                        Ok(output.clone())
-                    }
+
+                match rife {
+                    Ok(result) if result.status.success() && interpolated.is_file() => upscaled.clone().with_file_name(interpolated.file_name().unwrap_or_default()),
                     Ok(result) => {
-                        let _ = std::fs::remove_file(&output);
-                        let _ = std::fs::remove_file(&working);
+                        let _ = std::fs::remove_file(&upscaled);
+                        let _ = std::fs::remove_file(&interpolated);
                         let detail = String::from_utf8_lossy(&result.stderr);
-                        let line = detail.lines().last().unwrap_or("Final resolution conversion failed.");
-                        Err(format!("AI output was created, but final resizing failed: {line}"))
+                        let stdout = String::from_utf8_lossy(&result.stdout);
+                        let line = detail.lines().last()
+                            .or_else(|| stdout.lines().last())
+                            .unwrap_or("RIFE interpolation failed; check Vulkan support and available memory.");
+                        let _ = tx.send(Err(format!("AI FPS enhancement failed: {line}")));
+                        return;
                     }
-                    Err(e) => Err(format!("AI output was created, but FFmpeg could not resize it: {e}")),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&upscaled);
+                        let _ = tx.send(Err(format!("Could not start RIFE: {e}")));
+                        return;
+                    }
                 }
             } else {
-                match std::fs::rename(&working, &output) {
-                    Ok(()) => Ok(output.clone()),
-                    Err(e) => Err(format!("AI output was created but could not be moved: {e}")),
-                }
+                upscaled.clone()
             };
+
+            // Final mux/normalisation: apply the requested output height and
+            // exact target FPS. If the RIFE multiplier is lower than the
+            // requested rate, FFmpeg fills the remaining cadence by duplication.
+            let mut filters = Vec::new();
+            if final_height > 0 {
+                filters.push(format!("scale=-2:{final_height}:flags=lanczos"));
+            }
+            filters.push(format!("fps={target_fps}"));
+            let filter = filters.join(",");
+            let encode = Command::new(&ffmpeg)
+                .creation_flags(0x08000000)
+                .args(["-hide_banner", "-y", "-i"])
+                .arg(&stage_input)
+                .args([
+                    "-map", "0:v:0",
+                    "-map", "0:a?",
+                    "-vf", &filter,
+                    "-c:v", "libx264",
+                    "-preset", "ultrafast",
+                    "-crf", "20",
+                    "-threads", "2",
+                    "-c:a", "copy",
+                    "-movflags", "+faststart",
+                ])
+                .arg(&output)
+                .output();
+
+            let outcome = match encode {
+                Ok(result) if result.status.success() && output.is_file() => Ok(output.clone()),
+                Ok(result) => {
+                    let _ = std::fs::remove_file(&output);
+                    let detail = String::from_utf8_lossy(&result.stderr);
+                    let line = detail.lines().last().unwrap_or("Final video assembly failed.");
+                    Err(format!("AI processing completed, but final video assembly failed: {line}"))
+                }
+                Err(e) => Err(format!("AI processing completed, but FFmpeg could not assemble the output: {e}")),
+            };
+
+            // Keep the original recording; clean only temporary intermediates.
+            let _ = std::fs::remove_file(&upscaled);
+            if run_rife {
+                let _ = std::fs::remove_file(&interpolated);
+            }
             let _ = tx.send(outcome);
+        });
         });
     }
 
@@ -1265,32 +1313,8 @@ impl eframe::App for LiteCapture {
                     ui.label("Optional Video2X engine • neural Real-ESRGAN models • Vulkan GPU processing");
                     if self.video2x_path.as_ref().map(|p| p.is_file()).unwrap_or(false) {
                         ui.horizontal(|ui| {
-                            ui.label("AI model / processor");
-                            egui::ComboBox::from_id_source("ai_upscale_model")
-                                .selected_text(match self.ai_model {
-                                    0 => "Real-ESRGAN Plus • 4×",
-                                    1 => "Real-ESRGAN Plus Anime • 4×",
-                                    2 => "Real-ESRGAN AnimeVideo v3 • 4×",
-                                    3 => "Real-CUGAN Models SE • 2×",
-                                    4 => "Real-CUGAN Models Pro • 2×",
-                                    5 => "Real-CUGAN Models Nose • 2×",
-                                    6 => "RIFE v4.26 • frame interpolation",
-                                    7 => "RIFE v4.25 • frame interpolation",
-                                    _ => "RIFE v4.6 • frame interpolation",
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.ai_model, 0, "Real-ESRGAN Plus • 4× — general footage");
-                                    ui.selectable_value(&mut self.ai_model, 1, "Real-ESRGAN Plus Anime • 4× — anime");
-                                    ui.selectable_value(&mut self.ai_model, 2, "Real-ESRGAN AnimeVideo v3 • 4× — anime video");
-                                    ui.separator();
-                                    ui.selectable_value(&mut self.ai_model, 3, "Real-CUGAN Models SE • 2×");
-                                    ui.selectable_value(&mut self.ai_model, 4, "Real-CUGAN Models Pro • 2×");
-                                    ui.selectable_value(&mut self.ai_model, 5, "Real-CUGAN Models Nose • 2×");
-                                    ui.separator();
-                                    ui.selectable_value(&mut self.ai_model, 6, "RIFE v4.26 — AI frame interpolation");
-                                    ui.selectable_value(&mut self.ai_model, 7, "RIFE v4.25 — AI frame interpolation");
-                                    ui.selectable_value(&mut self.ai_model, 8, "RIFE v4.6 — AI frame interpolation");
-                                });
+                            ui.label("AI enhancement pipeline");
+                            ui.strong("Real-ESRGAN Plus 4×  →  RIFE v4.26");
                         });
                         let has_recording = self.last_file.as_ref().map(|p| p.is_file()).unwrap_or(false);
                         if ui.add_enabled(
@@ -1299,7 +1323,7 @@ impl eframe::App for LiteCapture {
                         ).clicked() {
                             self.start_ai_upscale();
                         }
-                        ui.small("Real-ESRGAN and Real-CUGAN upscale spatial detail. RIFE generates intermediate frames (2× frame rate) rather than increasing resolution. These models run offline and may be very slow on Intel UHD.");
+                        ui.small("One click runs both stages sequentially: Real-ESRGAN Plus 4× improves spatial detail, then RIFE v4.26 generates intermediate frames when export FPS is higher than capture FPS. Very demanding on Intel UHD; keep the original recording as the source.");
                     } else if self.ai_installing {
                         ui.colored_label(egui::Color32::from_rgb(255, 194, 92), &self.ai_install_status);
                     } else {
