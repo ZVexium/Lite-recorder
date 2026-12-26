@@ -1,27 +1,32 @@
 # Lite Recorder
 
-A lightweight Windows recording workspace built in Rust.
+A lightweight Windows recording application written in Rust.
 
-## Current build
+## Current recording engine
+- App windows are enumerated with the Windows Capture library and captured through Windows Graphics Capture rather than FFmpeg gdigrab.
+- The primary display is captured through the same Windows Graphics Capture / Direct3D 11 path.
+- Frames are passed directly to the Windows Media Foundation H.264 encoder; hardware acceleration is used when Windows exposes a suitable encoder.
+- Cursor visibility is controlled by the Windows Capture API.
+- F9 starts/stops the selected window, or the primary display if no app is selected. F10 safely finalises the current MP4.
+- The capture target can be configured for 30, 60, or 120 FPS. The real rate depends on the display/game update rate and system load.
 
-Build revision: December 26, 2026.
-- Dark, multi-page recording workspace with Home, Sources, Recording, Recordings, Settings, and Keybinds.
-- App-window discovery through the Windows EnumWindows API, with automatic refresh every 3 seconds.
-- Full virtual-desktop capture, including monitors arranged left/right/above the primary display.
-- F9 starts/stops: records the selected app, or the desktop when no app is selected. F10 stops and finalises the MP4.
-- FFmpeg logs are saved beside the recording when a capture fails.
-- 30 FPS / 60 FPS controls, cursor toggle, and offline Lanczos resize after capture.
-- GitHub Actions stages the recorder and FFmpeg files directly into one artifact. GitHub downloads artifacts as a ZIP, but there is no extra ZIP nested inside.
+## Offline exports
+- Resolution presets include 1080p, 1440p, 4K, and 8K (7680×4320).
+- Frame-rate export presets include 60, 120, and 240 FPS.
+- Higher frame rates use FFmpeg motion-compensated interpolation; generated frames are not genuine game-captured frames.
+- Scaling uses Lanczos. Upscaling adds pixels, not original detail.
+- Export is run in the background and prefers Intel Quick Sync when the bundled FFmpeg build exposes a compatible encoder, with an x264 fallback.
+- 8K/240 FPS conversion can be extremely slow and create very large files on integrated-graphics laptops. It is an offline operation and does not run during recording.
 
 ## Known limitations
-- Capture currently uses FFmpeg gdigrab and CPU x264 ultrafast. It is a compatibility implementation, not OBS-level Windows Graphics Capture.
-- Desktop audio loopback, microphone input, Quick Sync hardware encoding, custom-editable hotkeys, and live preview are not implemented.
-- Some protected or exclusive-fullscreen app windows may not expose a normal window title. Desktop capture remains available regardless of app detection.
-- No zero-FPS-loss guarantee is possible; the capture and CPU encoder consume system resources.
-- Lanczos resize changes output dimensions but cannot recreate missing source detail.
+- App/window capture support depends on the Windows Graphics Capture API and how the target application presents its window. Some protected or exclusive-fullscreen content may still not be capturable.
+- Desktop capture currently targets the primary display, not a stitched multi-monitor canvas.
+- Desktop audio loopback and microphone capture are not implemented.
+- Quick Sync availability depends on the installed Intel graphics driver and the bundled FFmpeg build.
+- No zero-FPS-loss or fixed-FPS guarantee is possible.
 
-## Install
-Download the LiteRecorder-Windows-x64 artifact from the latest successful run in the Actions tab. Extract it once and run litecapture.exe. Keep the FFmpeg files in the same folder. Rust is not required on your PC.
+## Download
+Open the Actions tab and download the LiteRecorder-Windows-x64 artifact from the latest successful Build Windows app run. Extract the GitHub artifact ZIP once and run litecapture.exe. Keep ffmpeg.exe and its bundled runtime files in the same folder for exports. Rust is not required on your PC.
 
-## Build locally
-Requires Rust stable and FFmpeg on PATH. Run cargo run --release.
+## Local development
+Requires Rust stable and Windows 10/11. Run cargo build --release.
