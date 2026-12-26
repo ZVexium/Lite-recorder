@@ -174,8 +174,9 @@ impl LiteCapture {
         let found: Vec<RunningApp> = Vec::new();
 
         self.apps = found;
-        self.selected = previous_pid.and_then(|pid| self.apps.iter().position(|a| a.pid == pid))
-            .or_else(|| if self.apps.is_empty() { None } else { Some(0) });
+        // Do not silently choose an arbitrary window. The user must pick an app;
+        // otherwise the global start hotkey falls back to full-desktop capture.
+        self.selected = previous_pid.and_then(|pid| self.apps.iter().position(|a| a.pid == pid));
         self.last_app_refresh = Instant::now();
         if self.recording.is_none() {
             self.status = if self.apps.is_empty() {
@@ -201,6 +202,7 @@ impl LiteCapture {
 
     fn start(&mut self, desktop: bool) {
         if self.recording.is_some() { return; }
+        if !desktop { self.refresh_apps(); }
 
         let target = if desktop {
             "desktop".to_string()
