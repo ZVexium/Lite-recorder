@@ -10,7 +10,11 @@ use std::{
     ffi::c_void,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver},
+        Arc,
+    },
     os::windows::process::CommandExt,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -26,10 +30,9 @@ use windows_capture::{
     monitor::Monitor,
     settings::{
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
     },
     window::Window,
-    GraphicsCaptureItem,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,10 +51,12 @@ struct CaptureFlags {
     height: u32,
     fps: u32,
     bitrate: u32,
+    frame_counter: Arc<AtomicU64>,
 }
 
 struct RecorderCapture {
     encoder: Option<VideoEncoder>,
+    frame_counter: Arc<AtomicU64>,
 }
 
 impl RecorderCapture {
@@ -78,7 +83,7 @@ impl GraphicsCaptureApiHandler for RecorderCapture {
         let audio = AudioSettingsBuilder::new().disabled(true);
         let container = ContainerSettingsBuilder::new();
         let encoder = VideoEncoder::new(video, audio, container, &ctx.flags.output)?;
-        Ok(Self { encoder: Some(encoder) })
+        Ok(Self { encoder: Some(encoder), frame_counter: ctx.flags.frame_counter.clone() })
     }
 
     fn on_frame_arrived(
@@ -88,6 +93,7 @@ impl GraphicsCaptureApiHandler for RecorderCapture {
     ) -> Result<(), Self::Error> {
         if let Some(encoder) = self.encoder.as_mut() {
             encoder.send_frame(frame)?;
+            self.frame_counter.fetch_add(1, Ordering::Relaxed);
         } else {
             capture_control.stop();
         }
@@ -117,6 +123,10 @@ struct LiteCapture {
     export_fps: u32,
     export_rx: Option<Receiver<Result<PathBuf, String>>>,
     export_running: bool,
+    capture_frames: Option<Arc<AtomicU64>>,
+    sampled_frame_count: u64,
+    actual_capture_fps: u32,
+    fps_sample_time: Instant,
     files: Vec<PathBuf>,
     audio_enabled: bool,
     show_cursor: bool,
@@ -160,9 +170,13 @@ impl LiteCapture {
             export_fps: 60,
             export_rx: None,
             export_running: false,
+            capture_frames: None,
+            sampled_frame_count: 0,
+            actual_capture_fps: 0,
+            fps_sample_time: Instant::now(),
             files: Vec::new(),
             audio_enabled: false,
-            show_cursor: true,
+            show_cursor: false,
         };
         let _ = std::fs::create_dir_all(&app.output_dir);
         app.refresh_apps();
@@ -227,7 +241,7 @@ impl LiteCapture {
         target: String,
     )
     where
-        T: TryInto<GraphicsCaptureItem> + Send + 'static,
+        T: TryInto<GraphicsCaptureItemType> + Send + 'static,
     {
         let output = self.output_file();
         let _ = std::fs::create_dir_all(&self.output_dir);
@@ -235,12 +249,14 @@ impl LiteCapture {
         let height = height.max(2) & !1;
         let bitrate = if width >= 3840 { 32_000_000 } else if width >= 2560 { 20_000_000 } else { 12_000_000 };
 
+        let frame_counter = Arc::new(AtomicU64::new(0));
         let flags = CaptureFlags {
             output: output.clone(),
             width,
             height,
             fps: self.fps,
             bitrate,
+            frame_counter: frame_counter.clone(),
         };
         let cursor = if self.show_cursor {
             CursorCaptureSettings::WithCursor
@@ -252,8 +268,8 @@ impl LiteCapture {
             item,
             cursor,
             DrawBorderSettings::WithoutBorder,
-            SecondaryWindowSettings::Include,
-            MinimumUpdateIntervalSettings::Custom(Duration::from_micros((1_000_000u64 / self.fps.max(1) as u64).max(1))),
+            SecondaryWindowSettings::Default,
+            MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
             ColorFormat::Rgba8,
             flags,
@@ -262,6 +278,10 @@ impl LiteCapture {
         match RecorderCapture::start_free_threaded(settings) {
             Ok(control) => {
                 self.last_file = Some(output.clone());
+                self.capture_frames = Some(frame_counter);
+                self.sampled_frame_count = 0;
+                self.actual_capture_fps = 0;
+                self.fps_sample_time = Instant::now();
                 self.recording = Some(control);
                 self.status = format!(
                     "Recording {target} at up to {} FPS — {}",
@@ -474,6 +494,7 @@ impl eframe::App for LiteCapture {
         let capture_finished = self.recording.as_ref().map(|capture| capture.is_finished()).unwrap_or(false);
         if capture_finished {
             if let Some(capture) = self.recording.take() {
+                self.capture_frames = None;
                 self.status = match capture.wait() {
                     Ok(()) => "Capture finished and the MP4 was saved.".into(),
                     Err(e) => format!("Capture ended with an error: {e}"),
@@ -482,6 +503,19 @@ impl eframe::App for LiteCapture {
             }
         }
         self.check_export();
+
+        if self.recording.is_some() {
+            if let Some(counter) = &self.capture_frames {
+                let elapsed = self.fps_sample_time.elapsed();
+                if elapsed >= Duration::from_secs(1) {
+                    let count = counter.load(Ordering::Relaxed);
+                    let delta = count.saturating_sub(self.sampled_frame_count);
+                    self.actual_capture_fps = (delta as f64 / elapsed.as_secs_f64()).round() as u32;
+                    self.sampled_frame_count = count;
+                    self.fps_sample_time = Instant::now();
+                }
+            }
+        }
 
         egui::TopBottomPanel::top("topbar").frame(egui::Frame::default().fill(egui::Color32::from_rgb(13, 18, 29)).inner_margin(egui::Margin::same(16.0))).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -811,8 +845,8 @@ impl eframe::App for LiteCapture {
                     ui.add_space(12.0);
                     egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
                         ui.heading("Capture engine");
-                        ui.label("FFmpeg gdigrab • CPU x264 ultrafast");
-                        ui.label("Compatibility capture path; hardware encoding and Windows Graphics Capture are not implemented yet.");
+                        ui.label("Windows Graphics Capture • Direct3D 11 • Media Foundation H.264");
+                        ui.label("Frames are sent directly from the GPU capture surface to the Windows encoder. Hardware use depends on your Intel driver.");
                     });
                 }
                 Page::Keybinds => {
