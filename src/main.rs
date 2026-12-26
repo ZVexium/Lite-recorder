@@ -214,7 +214,7 @@ impl eframe::App for LiteCapture {
         }
         if toggle { if self.recording.is_some() { self.stop(); } else { self.start(false); } }
         if stop_now { self.stop(); }
-        if self.last_app_refresh.elapsed() >= Duration::from_secs(3) && self.recording.is_none() {
+        if self.last_app_refresh.elapsed() >= Duration::from_secs(3) {
             self.refresh_apps();
         }
         if let Some(child) = self.recording.as_mut() {
@@ -415,5 +415,15 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([820.0,580.0]),
         ..Default::default()
     };
-    eframe::run_native("Lite Recorder",options,Box::new(|_cc|Ok(Box::new(LiteCapture::new()))))
+    eframe::run_native("Lite Recorder",options,Box::new(|cc| {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = egui::Color32::from_rgb(17, 22, 34);
+        visuals.window_fill = egui::Color32::from_rgb(23, 29, 44);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(35, 44, 63);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(49, 76, 112);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(42, 112, 174);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(35, 116, 190);
+        cc.egui_ctx.set_visuals(visuals);
+        Ok(Box::new(LiteCapture::new()))
+    }))
 }
