@@ -976,7 +976,27 @@ Write-Output $exe.FullName
     }
 
     fn nav_button(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str) -> bool {
-        ui.selectable_label(selected, format!("{icon}   {label}")).clicked()
+        let fill = if selected {
+            egui::Color32::from_rgb(31, 83, 119)
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let stroke = if selected {
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(54, 143, 202))
+        } else {
+            egui::Stroke::new(1.0, egui::Color32::TRANSPARENT)
+        };
+        ui.add_sized(
+            [ui.available_width(), 42.0],
+            egui::Button::new(
+                egui::RichText::new(format!("{icon}    {label}"))
+                    .size(14.0)
+                    .color(if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(164, 179, 202) })
+            )
+            .fill(fill)
+            .stroke(stroke)
+            .rounding(egui::Rounding::same(9.0))
+        ).clicked()
     }
 }
 
@@ -1035,41 +1055,75 @@ impl eframe::App for LiteCapture {
             }
         }
 
-        egui::TopBottomPanel::top("topbar").frame(egui::Frame::default().fill(egui::Color32::from_rgb(13, 18, 29)).inner_margin(egui::Margin::same(16.0))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.colored_label(egui::Color32::from_rgb(91, 190, 255), egui::RichText::new("◈ LITE").strong().size(19.0));
-                ui.label(egui::RichText::new("RECORDER").strong().size(19.0));
-                ui.separator();
-                if self.recording.is_some() {
-                    ui.colored_label(egui::Color32::LIGHT_RED, "● RECORDING");
-                } else { ui.label("Ready"); }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("Windows • Desktop capture");
+        egui::TopBottomPanel::top("topbar")
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(10, 15, 26))
+                .inner_margin(egui::Margin::symmetric(22.0, 13.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("◈").size(25.0).strong()
+                        .color(egui::Color32::from_rgb(69, 178, 255)));
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("LITE RECORDER").size(15.0).strong()
+                            .color(egui::Color32::from_rgb(239, 245, 255)));
+                        ui.label(egui::RichText::new("CAPTURE STUDIO").size(9.0).strong()
+                            .color(egui::Color32::from_rgb(105, 130, 161)));
+                    });
+                    ui.add_space(18.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    if self.recording.is_some() {
+                        ui.label(egui::RichText::new("●  RECORDING").strong()
+                            .color(egui::Color32::from_rgb(255, 103, 123)));
+                    } else {
+                        ui.label(egui::RichText::new("●  SYSTEM READY").strong()
+                            .color(egui::Color32::from_rgb(88, 211, 164)));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new("F9  START / STOP     F10  STOP")
+                            .small().color(egui::Color32::from_rgb(117, 139, 166)));
+                        ui.add_space(12.0);
+                        ui.label(egui::RichText::new("WINDOWS").small().strong()
+                            .color(egui::Color32::from_rgb(92, 160, 211)));
+                    });
                 });
             });
-        });
 
-        egui::SidePanel::left("sidebar").exact_width(205.0).frame(egui::Frame::default().fill(egui::Color32::from_rgb(18, 24, 38)).inner_margin(egui::Margin::same(16.0))).show(ctx, |ui| {
-            ui.add_space(12.0);
-            ui.label("WORKSPACE");
-            ui.add_space(6.0);
-            for (page, icon, name) in [
-                (Page::Home,"⌂","Home"),(Page::Sources,"▣","Sources"),
-                (Page::Recording,"◉","Recording"),(Page::Files,"▤","Recordings"),
-            ] {
-                if Self::nav_button(ui, self.page == page, icon, name) { self.page = page; }
-            }
-            ui.add_space(18.0);
-            ui.label("PREFERENCES");
-            if Self::nav_button(ui,self.page==Page::Settings,"⚙","Settings") { self.page=Page::Settings; }
-            if Self::nav_button(ui,self.page==Page::Keybinds,"⌨","Keybinds") { self.page=Page::Keybinds; }
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.separator();
-                ui.small("LITE RECORDER  •  WINDOWS");
-                ui.small("F9  Start / stop");
-                ui.small("F10  Stop");
+        egui::SidePanel::left("sidebar").exact_width(218.0)
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(14, 21, 34))
+                .inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 22.0, bottom: 14.0 }))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("MAIN MENU").size(10.0).strong()
+                    .color(egui::Color32::from_rgb(102, 127, 157)));
+                ui.add_space(10.0);
+                for (page, icon, name) in [
+                    (Page::Home,"⌂","Overview"),(Page::Sources,"▣","Capture sources"),
+                    (Page::Recording,"◉","Studio"),(Page::Files,"▤","Recordings"),
+                ] {
+                    if Self::nav_button(ui, self.page == page, icon, name) { self.page = page; }
+                    ui.add_space(4.0);
+                }
+                ui.add_space(22.0);
+                ui.label(egui::RichText::new("CONFIGURATION").size(10.0).strong()
+                    .color(egui::Color32::from_rgb(102, 127, 157)));
+                ui.add_space(10.0);
+                if Self::nav_button(ui,self.page==Page::Settings,"⚙","Settings") { self.page=Page::Settings; }
+                ui.add_space(4.0);
+                if Self::nav_button(ui,self.page==Page::Keybinds,"⌨","Keyboard shortcuts") { self.page=Page::Keybinds; }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    egui::Frame::group(ui.style())
+                        .fill(egui::Color32::from_rgb(19, 31, 48))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(35, 54, 77)))
+                        .rounding(egui::Rounding::same(10.0))
+                        .inner_margin(egui::Margin::same(12.0))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("LIGHTWEIGHT BY DESIGN").size(9.0).strong()
+                                .color(egui::Color32::from_rgb(83, 177, 237)));
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("Fast capture. Simple workflow.")
+                                .small().color(egui::Color32::from_rgb(155, 174, 199)));
+                        });
+                });
             });
-        });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(12.0);
@@ -1486,15 +1540,29 @@ fn main() -> eframe::Result<()> {
     };
     eframe::run_native("Lite Recorder",options,Box::new(|cc| {
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(15, 21, 33);
-        visuals.extreme_bg_color = egui::Color32::from_rgb(11, 15, 25);
-        visuals.window_fill = egui::Color32::from_rgb(23, 29, 44);
-        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 47, 67);
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(219, 230, 245));
-        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(48, 92, 132);
-        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(29, 136, 201);
+        visuals.panel_fill = egui::Color32::from_rgb(17, 25, 40);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(12, 18, 30);
+        visuals.window_fill = egui::Color32::from_rgb(20, 29, 45);
+        visuals.faint_bg_color = egui::Color32::from_rgb(23, 34, 52);
+        visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(21, 31, 48);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(31, 44, 64);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(218, 230, 246));
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(42, 78, 111);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(30, 127, 190);
         visuals.selection.bg_fill = egui::Color32::from_rgb(35, 116, 190);
+        visuals.window_rounding = egui::Rounding::same(12.0);
+        visuals.widgets.noninteractive.rounding = egui::Rounding::same(9.0);
+        visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
+        visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
+        visuals.widgets.active.rounding = egui::Rounding::same(8.0);
+        visuals.widgets.open.rounding = egui::Rounding::same(8.0);
         cc.egui_ctx.set_visuals(visuals);
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(10.0, 10.0);
+        style.spacing.button_padding = egui::vec2(13.0, 8.0);
+        style.spacing.indent = 18.0;
+        cc.egui_ctx.set_style(style);
         Ok(Box::new(LiteCapture::new()))
     }))
 }
