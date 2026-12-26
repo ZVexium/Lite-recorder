@@ -29,7 +29,7 @@ use windows_capture::{
         MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
     },
     window::Window,
-    GraphicsCaptureItemType,
+    GraphicsCaptureItem,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -227,7 +227,7 @@ impl LiteCapture {
         target: String,
     )
     where
-        T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+        T: TryInto<GraphicsCaptureItem> + Send + 'static,
     {
         let output = self.output_file();
         let _ = std::fs::create_dir_all(&self.output_dir);
@@ -253,7 +253,7 @@ impl LiteCapture {
             cursor,
             DrawBorderSettings::WithoutBorder,
             SecondaryWindowSettings::Include,
-            MinimumUpdateIntervalSettings::Default,
+            MinimumUpdateIntervalSettings::Custom(Duration::from_micros((1_000_000u64 / self.fps.max(1) as u64).max(1))),
             DirtyRegionSettings::Default,
             ColorFormat::Rgba8,
             flags,
@@ -505,7 +505,7 @@ impl eframe::App for LiteCapture {
                                 ui.colored_label(egui::Color32::from_rgb(98, 199, 255), "DISPLAY CAPTURE");
                                 ui.add_space(5.0);
                                 ui.heading(egui::RichText::new("Entire desktop").size(22.0));
-                                ui.label("Capture your full virtual desktop, including connected monitors.");
+                                ui.label("Capture the full primary display using Windows Graphics Capture.");
                                 ui.add_space(14.0);
                                 if ui.add_sized([ui.available_width(), 42.0],
                                     egui::Button::new(egui::RichText::new("●  Record entire desktop").strong())).clicked() {
