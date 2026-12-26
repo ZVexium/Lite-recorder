@@ -434,10 +434,12 @@ impl LiteCapture {
 
         thread::spawn(move || {
             let scale = format!("scale={width}:{height}:flags=lanczos");
+            // Interpolate at source resolution first, then scale. This avoids
+            // doing optical-flow estimation on 4K/8K pixels for every generated frame.
             let filter = if output_fps > source_fps {
-                format!("{scale},minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1")
+                format!("minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,{scale}")
             } else if output_fps < source_fps {
-                format!("{scale},fps={output_fps}")
+                format!("fps={output_fps},{scale}")
             } else {
                 scale
             };
@@ -519,7 +521,7 @@ impl LiteCapture {
             self.export_rx = None;
             self.export_running = false;
             match result {
-                Ok(path) => self.status = format!("Export complete: {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                Ok(path) => self.status = format!("Finished and saved: {}", path.file_name().unwrap_or_default().to_string_lossy()),
                 Err(error) => self.status = error,
             }
             self.refresh_files();
