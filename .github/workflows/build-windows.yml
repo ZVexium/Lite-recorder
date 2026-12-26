@@ -32,7 +32,7 @@ jobs:
           Copy-Item target/release/litecapture.exe staging/
           $ffmpeg = (Get-Command ffmpeg.exe).Source
           $ffmpegDir = Split-Path $ffmpeg
-          Copy-Item "$ffmpegDir\\*" staging/ -Recurse -Force
+          Copy-Item -Path (Join-Path $ffmpegDir '*') -Destination staging -Recurse -Force
           Set-Content -Path staging/README.txt -Value @"
           Lite Recorder prototype
           Run litecapture.exe. FFmpeg is bundled in this folder.
