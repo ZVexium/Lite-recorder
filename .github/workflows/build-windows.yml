@@ -36,12 +36,13 @@ jobs:
           $ffmpegDir = $ffmpegExe.Directory.FullName
           Copy-Item -Path (Join-Path $ffmpegDir '*') -Destination staging -Recurse -Force
           Set-Content -Path staging/README.txt -Value @"
-          Lite Recorder prototype
-          Run litecapture.exe. FFmpeg is bundled in this folder.
-          App windows are detected through native Windows window enumeration.
-          Desktop mode captures the full virtual desktop using FFmpeg gdigrab.
-          This build currently records video only; desktop audio is not implemented.
-          Encoding uses CPU x264 ultrafast and is not yet hardware accelerated.
+          Lite Recorder Windows build
+          Run litecapture.exe. FFmpeg is bundled for offline video exports and MP4 fast-start.
+          App-window and primary-display capture use Windows Graphics Capture.
+          Frames are submitted to the Windows Media Foundation H.264 encoder.
+          Cursor capture is off by default to reduce cursor-compositing flicker.
+          Desktop audio loopback and microphone recording are not implemented.
+          8K scaling and 240 FPS interpolation are offline exports, not live capture.
           "@
 
       - name: Upload portable build
