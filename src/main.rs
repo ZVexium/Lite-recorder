@@ -365,10 +365,18 @@ Write-Output $exe.FullName
         };
         self.video2x_path = Some(engine.clone());
 
-        let (model, scale, model_label) = if self.ai_model == 1 {
-            ("realesr-animevideov3", 2u32, "AnimeVideo-v3-2x")
-        } else {
-            ("realesrgan-plus", 4u32, "RealESRGAN-Plus-4x")
+        // Video2X 6.4.0 model set. RIFE is a temporal frame-interpolation
+        // processor, while RealESRGAN and RealCUGAN are spatial upscalers.
+        let (processor, model_args, model_label): (&str, Vec<&str>, &str) = match self.ai_model {
+            0 => ("realesrgan", vec!["-s", "4", "--realesrgan-model", "realesrgan-plus"], "RealESRGAN-Plus-4x"),
+            1 => ("realesrgan", vec!["-s", "4", "--realesrgan-model", "realesrgan-plus-anime"], "RealESRGAN-Plus-Anime-4x"),
+            2 => ("realesrgan", vec!["-s", "4", "--realesrgan-model", "realesr-animevideov3"], "RealESRGAN-AnimeVideo-v3-4x"),
+            3 => ("realcugan", vec!["-s", "2", "-n", "0", "--realcugan-model", "models-se"], "RealCUGAN-SE-2x"),
+            4 => ("realcugan", vec!["-s", "2", "-n", "0", "--realcugan-model", "models-pro"], "RealCUGAN-Pro-2x"),
+            5 => ("realcugan", vec!["-s", "2", "-n", "0", "--realcugan-model", "models-nose"], "RealCUGAN-Nose-2x"),
+            6 => ("rife", vec!["-m", "2", "--rife-model", "rife-v4.26"], "RIFE-v4.26"),
+            7 => ("rife", vec!["-m", "2", "--rife-model", "rife-v4.25"], "RIFE-v4.25"),
+            _ => ("rife", vec!["-m", "2", "--rife-model", "rife-v4.6"], "RIFE-v4.6"),
         };
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let stem = input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording");
@@ -392,10 +400,9 @@ Write-Output $exe.FullName
                 .arg(&input)
                 .arg("-o")
                 .arg(&working)
-                .args(["-p", "realesrgan", "-s"])
-                .arg(scale.to_string())
+                .args(["-p", processor])
+                .args(model_args)
                 .args([
-                    "--realesrgan-model", model,
                     "--thread-count", "2",
                     "-c", "libx264",
                     "-e", "preset=ultrafast",
@@ -1258,16 +1265,31 @@ impl eframe::App for LiteCapture {
                     ui.label("Optional Video2X engine • neural Real-ESRGAN models • Vulkan GPU processing");
                     if self.video2x_path.as_ref().map(|p| p.is_file()).unwrap_or(false) {
                         ui.horizontal(|ui| {
-                            ui.label("AI model");
+                            ui.label("AI model / processor");
                             egui::ComboBox::from_id_source("ai_upscale_model")
-                                .selected_text(if self.ai_model == 1 {
-                                    "AnimeVideo v3 • 2×"
-                                } else {
-                                    "Real-ESRGAN Plus • 4×"
+                                .selected_text(match self.ai_model {
+                                    0 => "Real-ESRGAN Plus • 4×",
+                                    1 => "Real-ESRGAN Plus Anime • 4×",
+                                    2 => "Real-ESRGAN AnimeVideo v3 • 4×",
+                                    3 => "Real-CUGAN Models SE • 2×",
+                                    4 => "Real-CUGAN Models Pro • 2×",
+                                    5 => "Real-CUGAN Models Nose • 2×",
+                                    6 => "RIFE v4.26 • frame interpolation",
+                                    7 => "RIFE v4.25 • frame interpolation",
+                                    _ => "RIFE v4.6 • frame interpolation",
                                 })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.ai_model, 0, "Real-ESRGAN Plus • 4× (general/game footage)");
-                                    ui.selectable_value(&mut self.ai_model, 1, "AnimeVideo v3 • 2× (animation)");
+                                    ui.selectable_value(&mut self.ai_model, 0, "Real-ESRGAN Plus • 4× — general footage");
+                                    ui.selectable_value(&mut self.ai_model, 1, "Real-ESRGAN Plus Anime • 4× — anime");
+                                    ui.selectable_value(&mut self.ai_model, 2, "Real-ESRGAN AnimeVideo v3 • 4× — anime video");
+                                    ui.separator();
+                                    ui.selectable_value(&mut self.ai_model, 3, "Real-CUGAN Models SE • 2×");
+                                    ui.selectable_value(&mut self.ai_model, 4, "Real-CUGAN Models Pro • 2×");
+                                    ui.selectable_value(&mut self.ai_model, 5, "Real-CUGAN Models Nose • 2×");
+                                    ui.separator();
+                                    ui.selectable_value(&mut self.ai_model, 6, "RIFE v4.26 — AI frame interpolation");
+                                    ui.selectable_value(&mut self.ai_model, 7, "RIFE v4.25 — AI frame interpolation");
+                                    ui.selectable_value(&mut self.ai_model, 8, "RIFE v4.6 — AI frame interpolation");
                                 });
                         });
                         let has_recording = self.last_file.as_ref().map(|p| p.is_file()).unwrap_or(false);
@@ -1277,7 +1299,7 @@ impl eframe::App for LiteCapture {
                         ).clicked() {
                             self.start_ai_upscale();
                         }
-                        ui.small("The selected saved-video resolution is applied after AI processing. Source / Native keeps the model's full 2× or 4× output. AI may invent texture details and can take a long time on Intel UHD.");
+                        ui.small("Real-ESRGAN and Real-CUGAN upscale spatial detail. RIFE generates intermediate frames (2× frame rate) rather than increasing resolution. These models run offline and may be very slow on Intel UHD.");
                     } else if self.ai_installing {
                         ui.colored_label(egui::Color32::from_rgb(255, 194, 92), &self.ai_install_status);
                     } else {
