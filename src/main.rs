@@ -179,6 +179,9 @@ impl LiteCapture {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let ffmpeg = base.join("ffmpeg.exe");
         let video2x_path = Self::discover_video2x(&base);
+        let ai_install_status = video2x_path.as_ref()
+            .map(|p| format!("AI engine ready: {}", p.display()))
+            .unwrap_or_else(|| "Optional AI upscaling engine is not installed.".into());
         let mut app = Self {
             page: Page::Home,
             apps: Vec::new(),
@@ -209,7 +212,7 @@ impl LiteCapture {
             video2x_path,
             ai_install_rx: None,
             ai_installing: false,
-            ai_install_status: "Optional AI upscaling engine is not installed.".into(),
+            ai_install_status,
             ai_model: 0,
         };
         let _ = std::fs::create_dir_all(&app.output_dir);
@@ -406,7 +409,10 @@ Write-Output $exe.FullName
                 Ok(output) => {
                     let _ = std::fs::remove_file(&working);
                     let detail = String::from_utf8_lossy(&output.stderr);
-                    let line = detail.lines().last().unwrap_or("Video2X failed; check Vulkan support and available memory.");
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let line = detail.lines().last()
+                        .or_else(|| stdout.lines().last())
+                        .unwrap_or("Video2X failed; check Vulkan support and available memory.");
                     let _ = tx.send(Err(format!("AI upscaling failed: {line}")));
                     return;
                 }
@@ -444,6 +450,7 @@ Write-Output $exe.FullName
                     }
                     Ok(result) => {
                         let _ = std::fs::remove_file(&output);
+                        let _ = std::fs::remove_file(&working);
                         let detail = String::from_utf8_lossy(&result.stderr);
                         let line = detail.lines().last().unwrap_or("Final resolution conversion failed.");
                         Err(format!("AI output was created, but final resizing failed: {line}"))
