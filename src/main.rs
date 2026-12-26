@@ -71,7 +71,7 @@ mod win_windows {
 
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid); }
-        if pid == 0 { return 1; }
+        if pid == 0 || pid == std::process::id() { return 1; }
 
         let apps = unsafe { &mut *(data_ptr as *mut Vec<RunningApp>) };
         apps.push(RunningApp { title, process: process_name(pid), pid });
@@ -202,7 +202,16 @@ impl LiteCapture {
 
     fn start(&mut self, desktop: bool) {
         if self.recording.is_some() { return; }
-        if !desktop { self.refresh_apps(); }
+        let mut desktop = desktop;
+        if !desktop {
+            self.refresh_apps();
+            if self.selected.is_none() {
+                // If the selected window closed between refreshes, do not fail
+                // with "no app to record" — use the desktop capture source.
+                desktop = true;
+                self.status = "No app window selected; switching to full desktop capture.".into();
+            }
+        }
 
         let target = if desktop {
             "desktop".to_string()
