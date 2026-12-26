@@ -10,7 +10,7 @@ use std::{
     ffi::c_void,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver},
     os::windows::process::CommandExt,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -361,21 +361,66 @@ impl LiteCapture {
                 scale
             };
 
-            let mut command = Command::new(&ffmpeg);
-            command.creation_flags(0x08000000);
-            command.args(["-hide_banner", "-y", "-i"])
-                .arg(&input)
-                .args(["-vf", &filter, "-fps_mode", "cfr", "-c:v", "libx264",
-                       "-preset", "ultrafast", "-crf", "21", "-pix_fmt", "yuv420p",
-                       "-movflags", "+faststart"])
-                .arg(&output)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+            // Prefer Intel Quick Sync for export encoding when this FFmpeg build
+            // exposes it. Fall back to x264 if the hardware path rejects the job.
+            let encoder_list = Command::new(&ffmpeg)
+                .creation_flags(0x08000000)
+                .args(["-hide_banner", "-encoders"])
+                .output()
+                .ok()
+                .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+                .unwrap_or_default();
 
-            let result = match command.status() {
-                Ok(status) if status.success() => Ok(output),
-                Ok(status) => Err(format!("FFmpeg export failed ({status}).")),
-                Err(e) => Err(format!("Could not launch FFmpeg: {e}")),
+            let qsv_codec = if width >= 3840 && encoder_list.contains("hevc_qsv") {
+                Some("hevc_qsv")
+            } else if encoder_list.contains("h264_qsv") {
+                Some("h264_qsv")
+            } else {
+                None
+            };
+
+            let run_export = |codec: &str, qsv: bool, destination: &PathBuf| {
+                let mut command = Command::new(&ffmpeg);
+                command.creation_flags(0x08000000);
+                command.args(["-hide_banner", "-y", "-i"])
+                    .arg(&input)
+                    .args(["-vf", &filter, "-fps_mode", "cfr", "-c:v", codec]);
+
+                if qsv {
+                    command.args(["-preset", "veryfast", "-global_quality", "25"]);
+                } else {
+                    command.args(["-preset", "ultrafast", "-crf", "21"]);
+                }
+
+                command.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+                    .arg(destination)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                command.status()
+            };
+
+            let result = if let Some(codec) = qsv_codec {
+                let temporary = output.with_extension("qsv_tmp.mp4");
+                match run_export(codec, true, &temporary) {
+                    Ok(status) if status.success() => {
+                        let _ = std::fs::rename(&temporary, &output);
+                        if output.exists() { Ok(output.clone()) } else { Err("Quick Sync export completed but the output could not be moved.".into()) }
+                    }
+                    _ => {
+                        let _ = std::fs::remove_file(&temporary);
+                        match run_export("libx264", false, &output) {
+                            Ok(status) if status.success() => Ok(output.clone()),
+                            Ok(status) => Err(format!("Hardware export and CPU fallback both failed ({status}).")),
+                            Err(e) => Err(format!("Could not launch FFmpeg: {e}")),
+                        }
+                    }
+                }
+            } else {
+                match run_export("libx264", false, &output) {
+                    Ok(status) if status.success() => Ok(output.clone()),
+                    Ok(status) => Err(format!("FFmpeg export failed ({status}).")),
+                    Err(e) => Err(format!("Could not launch FFmpeg: {e}")),
+                }
             };
             let _ = tx.send(result);
         });
