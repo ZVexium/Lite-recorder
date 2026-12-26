@@ -3,6 +3,8 @@
 A lightweight Windows recording workspace built in Rust.
 
 ## Current build
+
+Build revision: December 26, 2026.
 - Dark, multi-page recording workspace with Home, Sources, Recording, Recordings, Settings, and Keybinds.
 - App-window discovery through the Windows EnumWindows API, with automatic refresh every 3 seconds.
 - Full virtual-desktop capture, including monitors arranged left/right/above the primary display.
