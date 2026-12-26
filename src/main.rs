@@ -186,7 +186,7 @@ impl LiteCapture {
             page: Page::Home,
             apps: Vec::new(),
             selected: None,
-            fps: 60,
+            fps: 30,
             output_dir: base.join("Recordings"),
             ffmpeg: if ffmpeg.exists() { ffmpeg.to_string_lossy().into_owned() } else { "ffmpeg.exe".into() },
             status: "Ready — choose an app or capture the desktop.".into(),
@@ -599,13 +599,14 @@ Write-Output $exe.FullName
         let _ = std::fs::create_dir_all(&self.output_dir);
         let width = width.max(2) & !1;
         let height = height.max(2) & !1;
-        let bitrate = if width >= 3840 { 32_000_000 } else if width >= 2560 { 20_000_000 } else { 12_000_000 };
+        // Conservative bitrates reduce encoder bandwidth and file growth. The
+        // hardware encoder's pixel workload is primarily determined by resolution/FPS.
+        let bitrate = if width >= 3840 { 18_000_000 } else if width >= 2560 { 10_000_000 } else { 6_000_000 };
 
         let target_fps = self.fps.max(1);
-        // Ask WGC for updates at about twice the desired output cadence. On
-        // high-refresh displays this helps avoid the default interval undershooting.
-        // The callback below still sends no more than the selected output FPS.
-        let update_interval = Duration::from_nanos(500_000_000u64 / target_fps as u64);
+        // Request updates only as often as the selected recording cadence. The
+        // previous 2x request needlessly woke the capture callback between frames.
+        let update_interval = Duration::from_nanos(1_000_000_000u64 / target_fps as u64);
         let frame_interval_ticks = 10_000_000i64 / target_fps as i64;
 
         let frame_counter = Arc::new(AtomicU64::new(0));
@@ -1377,8 +1378,8 @@ impl eframe::App for LiteCapture {
                     egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
                         ui.heading("Video");
                         ui.horizontal(|ui| {
-                            ui.label("Frame rate");
-                            ui.selectable_value(&mut self.fps, 30, "30 FPS");
+                            ui.label("Capture rate (game-safe default: 30)");
+                            ui.selectable_value(&mut self.fps, 30, "30 FPS • lowest impact");
                             ui.selectable_value(&mut self.fps, 60, "60 FPS");
                             ui.selectable_value(&mut self.fps, 120, "120 FPS");
                         });
@@ -1403,6 +1404,7 @@ impl eframe::App for LiteCapture {
                         });
                         ui.small("A resized copy is created after you stop recording. Live capture still uses the source size.");
                         ui.add_enabled(false, egui::Checkbox::new(&mut self.audio_enabled, "Desktop audio loopback (coming soon)"));
+                        ui.label("Recommended for Asphalt on Intel UHD: 30 FPS capture. This reduces capture/encoder work while leaving the game free to render at its normal FPS. Choose 60/120 only if the recorder stays stable.");
                         ui.label("Capture FPS is a target; the measured rate depends on the game's frame updates, display, and encoder.");
                     });
                     ui.add_space(12.0);
@@ -1421,7 +1423,7 @@ impl eframe::App for LiteCapture {
                     egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
                         ui.heading("Capture engine");
                         ui.label("Windows Graphics Capture • Direct3D 11 • Media Foundation H.264");
-                        ui.label("Frames are sent directly from the GPU capture surface to the Windows encoder. Hardware use depends on your Intel driver.");
+                        ui.label("Frames are sent directly from the GPU capture surface to Windows Media Foundation H.264. Hardware use depends on your Intel driver; lower capture FPS and resolution are the strongest ways to reduce encoder load.");
                     });
                 }
                 Page::Keybinds => {
