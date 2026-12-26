@@ -39,14 +39,10 @@ jobs:
           Capture uses FFmpeg gdigrab and CPU x264. It is not yet optimized for minimum FPS impact.
           "@
 
-      - name: Package portable ZIP
-        shell: pwsh
-        run: Compress-Archive -Path staging/* -DestinationPath LiteRecorder-Windows-x64.zip
-
       - name: Upload portable build
         uses: actions/upload-artifact@v4
         with:
           name: LiteRecorder-Windows-x64
-          path: LiteRecorder-Windows-x64.zip
+          path: staging/*
           if-no-files-found: error
           retention-days: 14
