@@ -6,96 +6,96 @@ use global_hotkey::{
     hotkey::{Code, HotKey},
 };
 use std::{
+    error::Error,
+    ffi::c_void,
     path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver},
-    io::Write,
+    process::{Command, Stdio},
+    sync::mpsc::{self, Receiver, Sender},
     os::windows::process::CommandExt,
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use windows_capture::{
+    capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
+    encoder::{
+        AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder,
+        VideoSettingsBuilder, VideoSettingsSubType,
+    },
+    frame::Frame,
+    graphics_capture_api::InternalCaptureControl,
+    monitor::Monitor,
+    settings::{
+        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    },
+    window::Window,
+    GraphicsCaptureItemType,
 };
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page { Home, Sources, Recording, Files, Settings, Keybinds }
 
 #[derive(Clone)]
-struct RunningApp { title: String, process: String, pid: u32 }
+struct RunningApp { title: String, process: String, pid: u32, hwnd: usize }
 
 
-#[cfg(windows)]
-mod win_windows {
-    use super::RunningApp;
-    use std::{ffi::c_void, path::Path};
+type CaptureError = Box<dyn Error + Send + Sync>;
+type CaptureSession = CaptureControl<RecorderCapture, CaptureError>;
 
-    type Hwnd = *mut c_void;
-    type Bool = i32;
-    type Lparam = isize;
+struct CaptureFlags {
+    output: PathBuf,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+}
 
-    #[link(name = "user32")]
-    extern "system" {
-        fn EnumWindows(callback: Option<unsafe extern "system" fn(Hwnd, Lparam) -> Bool>, lparam: Lparam) -> Bool;
-        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
-        fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, max_count: i32) -> i32;
-        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
-        fn GetSystemMetrics(index: i32) -> i32;
-    }
+struct RecorderCapture {
+    encoder: Option<VideoEncoder>,
+}
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: Bool, process_id: u32) -> Hwnd;
-        fn QueryFullProcessImageNameW(process: Hwnd, flags: u32, exe_name: *mut u16, size: *mut u32) -> Bool;
-        fn CloseHandle(handle: Hwnd) -> Bool;
-    }
-
-    fn process_name(pid: u32) -> String {
-        unsafe {
-            let handle = OpenProcess(0x1000, 0, pid);
-            if handle.is_null() { return format!("PID {pid}"); }
-            let mut buffer = vec![0u16; 32768];
-            let mut size = buffer.len() as u32;
-            let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
-            let _ = CloseHandle(handle);
-            if ok == 0 { return format!("PID {pid}"); }
-            let full = String::from_utf16_lossy(&buffer[..size as usize]);
-            Path::new(&full).file_stem().and_then(|v| v.to_str())
-                .unwrap_or("Application").to_string()
+impl RecorderCapture {
+    fn finish_encoder(&mut self) -> Result<(), CaptureError> {
+        if let Some(encoder) = self.encoder.take() {
+            encoder.finish()?;
         }
+        Ok(())
+    }
+}
+
+impl GraphicsCaptureApiHandler for RecorderCapture {
+    type Flags = CaptureFlags;
+    type Error = CaptureError;
+
+    fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        // Capture frames stay on the Direct3D path and are handed directly to
+        // the Windows Media Foundation encoder rather than copied through
+        // CPU raw frames and encoded with x264.
+        let video = VideoSettingsBuilder::new(ctx.flags.width, ctx.flags.height)
+            .frame_rate(ctx.flags.fps)
+            .sub_type(VideoSettingsSubType::H264)
+            .bitrate(ctx.flags.bitrate);
+        let audio = AudioSettingsBuilder::new().disabled(true);
+        let container = ContainerSettingsBuilder::new();
+        let encoder = VideoEncoder::new(video, audio, container, &ctx.flags.output)?;
+        Ok(Self { encoder: Some(encoder) })
     }
 
-    unsafe extern "system" fn enum_window(hwnd: Hwnd, data_ptr: Lparam) -> Bool {
-        if unsafe { IsWindowVisible(hwnd) } == 0 { return 1; }
-        let mut title_buffer = [0u16; 1024];
-        let length = unsafe { GetWindowTextW(hwnd, title_buffer.as_mut_ptr(), title_buffer.len() as i32) };
-        if length <= 0 { return 1; }
-        let title = String::from_utf16_lossy(&title_buffer[..length as usize]).trim().to_string();
-        if title.is_empty() { return 1; }
-
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut pid); }
-        if pid == 0 || pid == std::process::id() { return 1; }
-
-        let apps = unsafe { &mut *(data_ptr as *mut Vec<RunningApp>) };
-        apps.push(RunningApp { title, process: process_name(pid), pid });
-        1
-    }
-
-    pub fn list_windows() -> Vec<RunningApp> {
-        let mut apps = Vec::<RunningApp>::new();
-        unsafe { EnumWindows(Some(enum_window), &mut apps as *mut Vec<RunningApp> as Lparam); }
-        apps.sort_by(|a, b| a.process.to_lowercase().cmp(&b.process.to_lowercase()));
-        apps.dedup_by(|a, b| a.pid == b.pid && a.title == b.title);
-        apps
-    }
-
-    pub fn virtual_screen() -> (i32, i32, u32, u32) {
-        unsafe {
-            let x = GetSystemMetrics(76);
-            let y = GetSystemMetrics(77);
-            let mut width = GetSystemMetrics(78);
-            let mut height = GetSystemMetrics(79);
-            if width <= 0 { width = GetSystemMetrics(0); }
-            if height <= 0 { height = GetSystemMetrics(1); }
-            (x, y, width.max(1) as u32, height.max(1) as u32)
+    fn on_frame_arrived(
+        &mut self,
+        frame: &mut Frame,
+        capture_control: InternalCaptureControl,
+    ) -> Result<(), Self::Error> {
+        if let Some(encoder) = self.encoder.as_mut() {
+            encoder.send_frame(frame)?;
+        } else {
+            capture_control.stop();
         }
+        Ok(())
+    }
+
+    fn on_closed(&mut self) -> Result<(), Self::Error> {
+        self.finish_encoder()
     }
 }
 
@@ -107,14 +107,16 @@ struct LiteCapture {
     output_dir: PathBuf,
     ffmpeg: String,
     status: String,
-    recording: Option<Child>,
+    recording: Option<CaptureSession>,
     hotkeys: Option<Receiver<GlobalHotKeyEvent>>,
     _hotkey_manager: Option<GlobalHotKeyManager>,
     f9_id: u32,
     f10_id: u32,
     last_file: Option<PathBuf>,
-    last_log: Option<PathBuf>,
     last_app_refresh: Instant,
+    export_fps: u32,
+    export_rx: Option<Receiver<Result<PathBuf, String>>>,
+    export_running: bool,
     files: Vec<PathBuf>,
     audio_enabled: bool,
     show_cursor: bool,
@@ -154,8 +156,10 @@ impl LiteCapture {
             _hotkey_manager: manager,
             f9_id, f10_id,
             last_file: None,
-            last_log: None,
             last_app_refresh: Instant::now(),
+            export_fps: 60,
+            export_rx: None,
+            export_running: false,
             files: Vec::new(),
             audio_enabled: false,
             show_cursor: true,
@@ -167,22 +171,37 @@ impl LiteCapture {
     }
 
     fn refresh_apps(&mut self) {
-        let previous_pid = self.selected.and_then(|i| self.apps.get(i).map(|a| a.pid));
-        #[cfg(windows)]
-        let found = win_windows::list_windows();
-        #[cfg(not(windows))]
-        let found: Vec<RunningApp> = Vec::new();
+        let previous_hwnd = self.selected.and_then(|i| self.apps.get(i).map(|a| a.hwnd));
+        let mut found = Vec::new();
 
+        match Window::enumerate() {
+            Ok(windows) => {
+                for window in windows {
+                    if !window.is_valid() { continue; }
+                    let title = window.title().unwrap_or_default().trim().to_string();
+                    if title.is_empty() { continue; }
+                    let pid = window.process_id().unwrap_or(0);
+                    if pid == 0 || pid == std::process::id() { continue; }
+                    let process = window.process_name().unwrap_or_else(|_| format!("PID {pid}"));
+                    let hwnd = window.as_raw_hwnd() as usize;
+                    found.push(RunningApp { title, process, pid, hwnd });
+                }
+            }
+            Err(e) => {
+                self.status = format!("Windows could not enumerate capturable windows: {e}");
+            }
+        }
+
+        found.sort_by(|a,b| a.process.to_lowercase().cmp(&b.process.to_lowercase()));
+        found.dedup_by(|a,b| a.hwnd == b.hwnd);
         self.apps = found;
-        // Do not silently choose an arbitrary window. The user must pick an app;
-        // otherwise the global start hotkey falls back to full-desktop capture.
-        self.selected = previous_pid.and_then(|pid| self.apps.iter().position(|a| a.pid == pid));
+        self.selected = previous_hwnd.and_then(|hwnd| self.apps.iter().position(|a| a.hwnd == hwnd));
         self.last_app_refresh = Instant::now();
         if self.recording.is_none() {
             self.status = if self.apps.is_empty() {
-                "No titled app windows found. Desktop capture is still available.".into()
+                "No capturable app windows found. Desktop capture remains available.".into()
             } else {
-                format!("Detected {} open window(s).", self.apps.len())
+                format!("Detected {} capturable app window(s).", self.apps.len())
             };
         }
     }
@@ -200,117 +219,179 @@ impl LiteCapture {
         self.output_dir.join(format!("LiteRecorder_{stamp}.mp4"))
     }
 
-    fn start(&mut self, desktop: bool) {
-        if self.recording.is_some() { return; }
-        let mut desktop = desktop;
-        if !desktop {
-            self.refresh_apps();
-            if self.selected.is_none() {
-                // If the selected window closed between refreshes, do not fail
-                // with "no app to record" — use the desktop capture source.
-                desktop = true;
-                self.status = "No app window selected; switching to full desktop capture.".into();
-            }
-        }
+    fn begin_capture<T>(
+        &mut self,
+        item: T,
+        width: u32,
+        height: u32,
+        target: String,
+    )
+    where
+        T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+    {
+        let output = self.output_file();
+        let _ = std::fs::create_dir_all(&self.output_dir);
+        let width = width.max(2) & !1;
+        let height = height.max(2) & !1;
+        let bitrate = if width >= 3840 { 32_000_000 } else if width >= 2560 { 20_000_000 } else { 12_000_000 };
 
-        let target = if desktop {
-            "desktop".to_string()
-        } else if let Some(i) = self.selected {
-            self.apps.get(i).map(|a| format!("title={}", a.title)).unwrap_or_default()
+        let flags = CaptureFlags {
+            output: output.clone(),
+            width,
+            height,
+            fps: self.fps,
+            bitrate,
+        };
+        let cursor = if self.show_cursor {
+            CursorCaptureSettings::WithCursor
         } else {
-            String::new()
+            CursorCaptureSettings::WithoutCursor
         };
 
-        if target.is_empty() {
-            self.status = "No app window is selected. Choose Desktop Capture or select a window below.".into();
+        let settings = Settings::new(
+            item,
+            cursor,
+            DrawBorderSettings::WithoutBorder,
+            SecondaryWindowSettings::Include,
+            MinimumUpdateIntervalSettings::Default,
+            DirtyRegionSettings::Default,
+            ColorFormat::Rgba8,
+            flags,
+        );
+
+        match RecorderCapture::start_free_threaded(settings) {
+            Ok(control) => {
+                self.last_file = Some(output.clone());
+                self.recording = Some(control);
+                self.status = format!(
+                    "Recording {target} at up to {} FPS — {}",
+                    self.fps,
+                    output.file_name().unwrap_or_default().to_string_lossy()
+                );
+                self.page = Page::Recording;
+            }
+            Err(e) => {
+                self.status = format!("Windows Graphics Capture could not start: {e}");
+            }
+        }
+    }
+
+    fn start(&mut self, desktop: bool) {
+        if self.recording.is_some() { return; }
+
+        if desktop {
+            match Monitor::primary() {
+                Ok(monitor) => {
+                    let width = monitor.width().unwrap_or(0).max(2) as u32;
+                    let height = monitor.height().unwrap_or(0).max(2) as u32;
+                    self.begin_capture(monitor, width, height, "primary desktop".into());
+                }
+                Err(e) => self.status = format!("Could not open the primary display: {e}"),
+            }
+            return;
+        }
+
+        self.refresh_apps();
+        let Some(index) = self.selected else {
+            self.status = "Select an app window first, or choose Record entire desktop.".into();
+            self.page = Page::Sources;
+            return;
+        };
+        let Some(app) = self.apps.get(index).cloned() else {
+            self.status = "That app window is no longer available. Scan again.".into();
+            self.page = Page::Sources;
+            return;
+        };
+
+        let window = Window::from_raw_hwnd(app.hwnd as *mut c_void);
+        if !window.is_valid() {
+            self.status = "That window cannot be captured. Restore it and scan again.".into();
             self.page = Page::Sources;
             return;
         }
 
-        let _ = std::fs::create_dir_all(&self.output_dir);
-        let output = self.output_file();
-        let log_path = output.with_extension("log");
-        let log_file = match std::fs::File::create(&log_path) {
-            Ok(file) => file,
-            Err(e) => {
-                self.status = format!("Cannot create recording log in {}: {e}", self.output_dir.display());
-                return;
-            }
-        };
-
-        let mut cmd = Command::new(&self.ffmpeg);
-        cmd.creation_flags(0x08000000);
-        cmd.args([
-            "-hide_banner", "-loglevel", "info", "-y",
-            "-f", "gdigrab",
-            "-framerate", if self.fps == 60 { "60" } else { "30" },
-            "-draw_mouse", if self.show_cursor { "1" } else { "0" },
-        ]);
-
-        // For desktop mode explicitly capture the full virtual desktop, including
-        // monitors arranged to the left or above the primary display.
-        if desktop {
-            #[cfg(windows)]
-            let (x, y, width, height) = win_windows::virtual_screen();
-            #[cfg(not(windows))]
-            let (x, y, width, height) = (0, 0, 1920, 1080);
-
-            cmd.arg("-offset_x").arg(x.to_string())
-                .arg("-offset_y").arg(y.to_string())
-                .arg("-video_size").arg(format!("{width}x{height}"));
-        }
-
-        cmd.arg("-i").arg(&target)
-            .args([
-                "-an", "-c:v", "libx264", "-preset", "ultrafast",
-                "-tune", "zerolatency", "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart",
-            ])
-            .arg(&output)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log_file));
-
-        match cmd.spawn() {
-            Ok(child) => {
-                self.last_file = Some(output.clone());
-                self.last_log = Some(log_path);
-                self.recording = Some(child);
-                self.status = if desktop {
-                    format!("Starting full desktop capture ({})…", output.file_name().unwrap_or_default().to_string_lossy())
-                } else {
-                    format!("Starting {}…", self.apps.get(self.selected.unwrap_or(usize::MAX))
-                        .map(|a| a.title.as_str()).unwrap_or("selected window"))
-                };
-                self.page = Page::Recording;
-            }
-            Err(e) => self.status = format!("Could not launch FFmpeg at '{}': {e}", self.ffmpeg),
-        }
+        let width = window.width().unwrap_or(0).max(2) as u32;
+        let height = window.height().unwrap_or(0).max(2) as u32;
+        self.begin_capture(window, width, height, format!("{} ({})", app.title, app.process));
     }
 
     fn stop(&mut self) {
-        if let Some(mut child) = self.recording.take() {
-            if let Some(mut input) = child.stdin.take() { let _ = input.write_all(b"q\n"); let _ = input.flush(); }
-            match child.wait() {
-                Ok(status) if status.success() => self.status = "Recording saved and MP4 finalised successfully.".into(),
-                Ok(status) => self.status = format!("FFmpeg exited with {status}. Check the .log file beside the recording."),
-                Err(e) => self.status = format!("Could not finish recording: {e}"),
-            }
+        if let Some(control) = self.recording.take() {
+            let callback = control.callback();
+            let finalize_result = callback.lock().finish_encoder();
+            let stop_result = control.stop();
+            self.status = match (finalize_result, stop_result) {
+                (Ok(()), Ok(())) => "Recording saved and MP4 finalised.".into(),
+                (Err(e), _) => format!("Video finalisation failed: {e}"),
+                (_, Err(e)) => format!("Capture stop reported an error: {e}"),
+            };
             self.refresh_files();
         }
     }
 
     fn resize_last(&mut self, width: u32, height: u32) {
-        let Some(input) = self.last_file.clone() else { self.status = "Record a video first.".into(); return; };
-        if !input.exists() { self.status = "Recording file not found.".into(); return; }
+        let Some(input) = self.last_file.clone() else {
+            self.status = "Record a video first.".into();
+            return;
+        };
+        if !input.exists() {
+            self.status = "Recording file not found.".into();
+            return;
+        }
+        if self.export_running {
+            self.status = "An export is already running.".into();
+            return;
+        }
+
         let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("recording");
-        let output = input.with_file_name(format!("{stem}_{width}x{height}.mp4"));
-        let filter = format!("scale={width}:{height}:flags=lanczos");
-        let result = Command::new(&self.ffmpeg).args(["-hide_banner","-y","-i"])
-            .arg(&input).args(["-vf",&filter,"-c:v","libx264","-preset","ultrafast","-crf","18"])
-            .arg(&output).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        self.status = match result { Ok(s) if s.success() => format!("Created {}", output.display()), _ => "Resize failed.".into() };
-        self.refresh_files();
+        let output = input.with_file_name(format!("{stem}_{width}x{height}_{}fps.mp4", self.export_fps));
+        let ffmpeg = self.ffmpeg.clone();
+        let source_fps = self.fps;
+        let output_fps = self.export_fps;
+        let (tx, rx) = mpsc::channel();
+        self.export_rx = Some(rx);
+        self.export_running = true;
+        self.status = format!("Exporting {}x{} at {} FPS in the background…", width, height, output_fps);
+
+        thread::spawn(move || {
+            let scale = format!("scale={width}:{height}:flags=lanczos");
+            let filter = if output_fps > source_fps {
+                format!("{scale},minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1")
+            } else {
+                scale
+            };
+
+            let mut command = Command::new(&ffmpeg);
+            command.creation_flags(0x08000000);
+            command.args(["-hide_banner", "-y", "-i"])
+                .arg(&input)
+                .args(["-vf", &filter, "-fps_mode", "cfr", "-c:v", "libx264",
+                       "-preset", "ultrafast", "-crf", "21", "-pix_fmt", "yuv420p",
+                       "-movflags", "+faststart"])
+                .arg(&output)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+
+            let result = match command.status() {
+                Ok(status) if status.success() => Ok(output),
+                Ok(status) => Err(format!("FFmpeg export failed ({status}).")),
+                Err(e) => Err(format!("Could not launch FFmpeg: {e}")),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn check_export(&mut self) {
+        let result = self.export_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = result {
+            self.export_rx = None;
+            self.export_running = false;
+            match result {
+                Ok(path) => self.status = format!("Export complete: {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                Err(error) => self.status = error,
+            }
+            self.refresh_files();
+        }
     }
 
     fn nav_button(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str) -> bool {
@@ -345,17 +426,17 @@ impl eframe::App for LiteCapture {
             self.refresh_apps();
             if active_status { self.status = "Recording in progress.".into(); }
         }
-        if let Some(child) = self.recording.as_mut() {
-            if let Ok(Some(exit)) = child.try_wait() {
-                self.recording = None;
-                let detail = self.last_log.as_ref().and_then(|p| std::fs::read_to_string(p).ok())
-                    .map(|v| v.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
-                    .filter(|v| !v.trim().is_empty());
-                self.status = detail.map(|v| format!("FFmpeg stopped ({exit}). Details: {v}"))
-                    .unwrap_or_else(|| format!("FFmpeg stopped unexpectedly ({exit}). Check the recording log."));
+        let capture_finished = self.recording.as_ref().map(|capture| capture.is_finished()).unwrap_or(false);
+        if capture_finished {
+            if let Some(capture) = self.recording.take() {
+                self.status = match capture.wait() {
+                    Ok(()) => "Capture finished and the MP4 was saved.".into(),
+                    Err(e) => format!("Capture ended with an error: {e}"),
+                };
                 self.refresh_files();
             }
         }
+        self.check_export();
 
         egui::TopBottomPanel::top("topbar").frame(egui::Frame::default().fill(egui::Color32::from_rgb(13, 18, 29)).inner_margin(egui::Margin::same(16.0))).show(ctx, |ui| {
             ui.horizontal(|ui| {
