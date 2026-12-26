@@ -150,6 +150,11 @@ struct LiteCapture {
     files: Vec<PathBuf>,
     audio_enabled: bool,
     show_cursor: bool,
+    video2x_path: Option<PathBuf>,
+    ai_install_rx: Option<Receiver<Result<PathBuf, String>>>,
+    ai_installing: bool,
+    ai_install_status: String,
+    ai_model: usize,
 }
 
 impl LiteCapture {
@@ -173,6 +178,7 @@ impl LiteCapture {
             .and_then(|p| p.parent().map(|p| p.to_path_buf()))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let ffmpeg = base.join("ffmpeg.exe");
+        let video2x_path = Self::discover_video2x(&base);
         let mut app = Self {
             page: Page::Home,
             apps: Vec::new(),
@@ -200,11 +206,258 @@ impl LiteCapture {
             files: Vec::new(),
             audio_enabled: false,
             show_cursor: false,
+            video2x_path,
+            ai_install_rx: None,
+            ai_installing: false,
+            ai_install_status: "Optional AI upscaling engine is not installed.".into(),
+            ai_model: 0,
         };
         let _ = std::fs::create_dir_all(&app.output_dir);
         app.refresh_apps();
         app.refresh_files();
         app
+    }
+
+    fn video2x_install_root(base: &PathBuf) -> PathBuf {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            PathBuf::from(local).join("Programs").join("LiteRecorder").join("Video2X")
+        } else {
+            base.join("AI").join("Video2X")
+        }
+    }
+
+    fn discover_video2x(base: &PathBuf) -> Option<PathBuf> {
+        let mut roots = vec![
+            Self::video2x_install_root(base),
+            base.join("Video2X"),
+            base.join("AI").join("Video2X"),
+        ];
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(local);
+            roots.push(local.join("Programs").join("video2x"));
+        }
+
+        for root in roots {
+            let marker = root.join("video2x-path.txt");
+            if let Ok(saved_path) = std::fs::read_to_string(&marker) {
+                let candidate = PathBuf::from(saved_path.trim());
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            let direct = root.join("video2x.exe");
+            if direct.is_file() {
+                return Some(direct);
+            }
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let nested = entry.path().join("video2x.exe");
+                    if nested.is_file() {
+                        return Some(nested);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn install_ai_engine(&mut self) {
+        if self.ai_installing || self.video2x_path.as_ref().map(|p| p.is_file()).unwrap_or(false) {
+            return;
+        }
+
+        let base = std::env::current_exe().ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let install_root = Self::video2x_install_root(&base);
+        let (tx, rx) = mpsc::channel();
+        self.ai_install_rx = Some(rx);
+        self.ai_installing = true;
+        self.ai_install_status = "Downloading Video2X 6.4.0 (~197 MB) and extracting the AI models…".into();
+
+        thread::spawn(move || {
+            let script = r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$install = Join-Path $env:LOCALAPPDATA 'Programs\LiteRecorder\Video2X'
+New-Item -ItemType Directory -Force -Path $install | Out-Null
+$archive = Join-Path $env:TEMP 'LiteRecorder-Video2X-6.4.0.zip'
+$url = 'https://github.com/k4yt3x/video2x/releases/download/6.4.0/video2x-windows-amd64.zip'
+Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
+Expand-Archive -LiteralPath $archive -DestinationPath $install -Force
+Remove-Item -LiteralPath $archive -Force
+$exe = Get-ChildItem -LiteralPath $install -Filter 'video2x.exe' -Recurse -File | Select-Object -First 1
+if (-not $exe) { throw 'The Video2X archive did not contain video2x.exe.' }
+Set-Content -LiteralPath (Join-Path $install 'video2x-path.txt') -Value $exe.FullName
+Write-Output $exe.FullName
+"#;
+            let result = Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+                .creation_flags(0x08000000)
+                .output();
+
+            let outcome = match result {
+                Ok(output) if output.status.success() => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let exe = stdout.lines()
+                        .map(str::trim)
+                        .rev()
+                        .find(|line| line.to_ascii_lowercase().ends_with("video2x.exe"))
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            let marker = install_root.join("video2x-path.txt");
+                            std::fs::read_to_string(marker).ok().map(|p| PathBuf::from(p.trim()))
+                        });
+                    match exe.filter(|p| p.is_file()) {
+                        Some(path) => Ok(path),
+                        None => Err("Video2X downloaded, but its executable could not be located.".into()),
+                    }
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let detail = stderr.lines().last().unwrap_or("PowerShell could not install Video2X.");
+                    Err(detail.to_string())
+                }
+                Err(e) => Err(format!("Could not start the Video2X installer: {e}")),
+            };
+            let _ = tx.send(outcome);
+        });
+    }
+
+    fn check_ai_install(&mut self) {
+        let result = self.ai_install_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = result {
+            self.ai_install_rx = None;
+            self.ai_installing = false;
+            match result {
+                Ok(path) => {
+                    self.video2x_path = Some(path.clone());
+                    self.ai_install_status = format!("AI engine ready: {}", path.display());
+                }
+                Err(error) => {
+                    self.ai_install_status = format!("AI engine setup failed: {error}");
+                }
+            }
+        }
+    }
+
+    fn start_ai_upscale(&mut self) {
+        if self.recording.is_some() || self.export_running {
+            self.ai_install_status = "Stop recording and finish other exports before AI upscaling.".into();
+            return;
+        }
+        let Some(input) = self.last_file.clone().filter(|p| p.is_file()) else {
+            self.ai_install_status = "Record a video first.".into();
+            return;
+        };
+        let base = std::env::current_exe().ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let engine = self.video2x_path.clone()
+            .filter(|p| p.is_file())
+            .or_else(|| Self::discover_video2x(&base));
+        let Some(engine) = engine else {
+            self.ai_install_status = "Install the AI engine first.".into();
+            return;
+        };
+        self.video2x_path = Some(engine.clone());
+
+        let (model, scale, model_label) = if self.ai_model == 1 {
+            ("realesr-animevideov3", 2u32, "AnimeVideo-v3-2x")
+        } else {
+            ("realesrgan-plus", 4u32, "RealESRGAN-Plus-4x")
+        };
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        let stem = input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording");
+        let working = input.with_file_name(format!("{stem}_AI_work_{stamp}.mp4"));
+        let output = if self.final_height > 0 {
+            input.with_file_name(format!("{stem}_{model_label}_{}p_{stamp}.mp4", self.final_height))
+        } else {
+            input.with_file_name(format!("{stem}_{model_label}_{stamp}.mp4"))
+        };
+        let final_height = self.final_height;
+        let ffmpeg = self.ffmpeg.clone();
+        let (tx, rx) = mpsc::channel();
+        self.export_rx = Some(rx);
+        self.export_running = true;
+        self.ai_install_status = format!("AI upscaling with {model_label}… this is an offline export.");
+
+        thread::spawn(move || {
+            let engine_dir = engine.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let video2x = Command::new(&engine)
+                .args(["--no-progress", "-i"])
+                .arg(&input)
+                .arg("-o")
+                .arg(&working)
+                .args(["-p", "realesrgan", "-s"])
+                .arg(scale.to_string())
+                .args([
+                    "--realesrgan-model", model,
+                    "--thread-count", "2",
+                    "-c", "libx264",
+                    "-e", "preset=ultrafast",
+                    "-e", "crf=22",
+                ])
+                .current_dir(engine_dir)
+                .output();
+
+            let video2x_output = match video2x {
+                Ok(output) if output.status.success() && working.is_file() => output,
+                Ok(output) => {
+                    let _ = std::fs::remove_file(&working);
+                    let detail = String::from_utf8_lossy(&output.stderr);
+                    let line = detail.lines().last().unwrap_or("Video2X failed; check Vulkan support and available memory.");
+                    let _ = tx.send(Err(format!("AI upscaling failed: {line}")));
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("Could not start Video2X: {e}")));
+                    return;
+                }
+            };
+            let _ = video2x_output;
+
+            let outcome = if final_height > 0 {
+                let filter = format!("scale=-2:{final_height}:flags=lanczos");
+                let encode = Command::new(&ffmpeg)
+                    .creation_flags(0x08000000)
+                    .args(["-hide_banner", "-y", "-i"])
+                    .arg(&working)
+                    .args([
+                        "-map", "0:v:0",
+                        "-map", "0:a?",
+                        "-vf", &filter,
+                        "-fps_mode", "passthrough",
+                        "-c:v", "libx264",
+                        "-preset", "ultrafast",
+                        "-crf", "22",
+                        "-threads", "2",
+                        "-c:a", "copy",
+                        "-movflags", "+faststart",
+                    ])
+                    .arg(&output)
+                    .output();
+                match encode {
+                    Ok(result) if result.status.success() && output.is_file() => {
+                        let _ = std::fs::remove_file(&working);
+                        Ok(output.clone())
+                    }
+                    Ok(result) => {
+                        let _ = std::fs::remove_file(&output);
+                        let detail = String::from_utf8_lossy(&result.stderr);
+                        let line = detail.lines().last().unwrap_or("Final resolution conversion failed.");
+                        Err(format!("AI output was created, but final resizing failed: {line}"))
+                    }
+                    Err(e) => Err(format!("AI output was created, but FFmpeg could not resize it: {e}")),
+                }
+            } else {
+                match std::fs::rename(&working, &output) {
+                    Ok(()) => Ok(output.clone()),
+                    Err(e) => Err(format!("AI output was created but could not be moved: {e}")),
+                }
+            };
+            let _ = tx.send(outcome);
+        });
     }
 
     fn refresh_apps(&mut self) {
@@ -688,6 +941,7 @@ impl eframe::App for LiteCapture {
             }
         }
         self.check_export();
+        self.check_ai_install();
 
         if self.recording.is_some() {
             if let Some(counter) = &self.capture_frames {
@@ -982,6 +1236,40 @@ impl eframe::App for LiteCapture {
                         ui.colored_label(egui::Color32::from_rgb(255, 194, 92), "Export / playback optimisation is running in the background…");
                     }
                     ui.small("Lanczos resizing increases pixel dimensions but cannot restore detail absent from the source. 8K at 240 FPS is extremely demanding and may take a very long time on an integrated-GPU laptop.");
+                    ui.add_space(18.0);
+                    ui.heading("AI video upscaling");
+                    ui.label("Optional Video2X engine • neural Real-ESRGAN models • Vulkan GPU processing");
+                    if self.video2x_path.as_ref().map(|p| p.is_file()).unwrap_or(false) {
+                        ui.horizontal(|ui| {
+                            ui.label("AI model");
+                            egui::ComboBox::from_id_source("ai_upscale_model")
+                                .selected_text(if self.ai_model == 1 {
+                                    "AnimeVideo v3 • 2×"
+                                } else {
+                                    "Real-ESRGAN Plus • 4×"
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.ai_model, 0, "Real-ESRGAN Plus • 4× (general/game footage)");
+                                    ui.selectable_value(&mut self.ai_model, 1, "AnimeVideo v3 • 2× (animation)");
+                                });
+                        });
+                        let has_recording = self.last_file.as_ref().map(|p| p.is_file()).unwrap_or(false);
+                        if ui.add_enabled(
+                            has_recording && !self.export_running && self.recording.is_none(),
+                            egui::Button::new("✦  AI upscale last recording")
+                        ).clicked() {
+                            self.start_ai_upscale();
+                        }
+                        ui.small("The selected saved-video resolution is applied after AI processing. Source / Native keeps the model's full 2× or 4× output. AI may invent texture details and can take a long time on Intel UHD.");
+                    } else if self.ai_installing {
+                        ui.colored_label(egui::Color32::from_rgb(255, 194, 92), &self.ai_install_status);
+                    } else {
+                        ui.label("The AI engine is an optional one-time download; it is not bundled in the recorder.");
+                        if ui.add_enabled(!self.export_running, egui::Button::new("Download AI upscaler • Video2X 6.4.0 (~197 MB)")).clicked() {
+                            self.install_ai_engine();
+                        }
+                    }
+                    ui.small(&self.ai_install_status);
                 }
                 Page::Files => {
                     ui.label(egui::RichText::new("VIDEO LIBRARY").small().strong()
