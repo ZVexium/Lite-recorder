@@ -127,6 +127,7 @@ struct LiteCapture {
     apps: Vec<RunningApp>,
     selected: Option<usize>,
     fps: u32,
+    recording_preset: usize,
     output_dir: PathBuf,
     ffmpeg: String,
     status: String,
@@ -187,6 +188,7 @@ impl LiteCapture {
             apps: Vec::new(),
             selected: None,
             fps: 30,
+            recording_preset: 0,
             output_dir: base.join("Recordings"),
             ffmpeg: if ffmpeg.exists() { ffmpeg.to_string_lossy().into_owned() } else { "ffmpeg.exe".into() },
             status: "Ready — choose an app or capture the desktop.".into(),
@@ -599,9 +601,13 @@ Write-Output $exe.FullName
         let _ = std::fs::create_dir_all(&self.output_dir);
         let width = width.max(2) & !1;
         let height = height.max(2) & !1;
-        // Conservative bitrates reduce encoder bandwidth and file growth. The
-        // hardware encoder's pixel workload is primarily determined by resolution/FPS.
-        let bitrate = if width >= 3840 { 18_000_000 } else if width >= 2560 { 10_000_000 } else { 6_000_000 };
+        // Presets tune capture cadence and bitrate. FPS/resolution dominate
+        // encoder work; bitrate mainly affects quality and file size.
+        let bitrate = match self.recording_preset {
+            0 => if width >= 3840 { 10_000_000 } else if width >= 2560 { 6_000_000 } else { 4_000_000 },
+            1 => if width >= 3840 { 18_000_000 } else if width >= 2560 { 10_000_000 } else { 6_000_000 },
+            _ => if width >= 3840 { 28_000_000 } else if width >= 2560 { 16_000_000 } else { 10_000_000 },
+        };
 
         let target_fps = self.fps.max(1);
         // Request updates only as often as the selected recording cadence. The
@@ -1377,9 +1383,29 @@ impl eframe::App for LiteCapture {
                     ui.add_space(12.0);
                     egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
                         ui.heading("Video");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Recording preset");
+                            if ui.selectable_label(self.recording_preset == 0, "Lowest impact").clicked() {
+                                self.recording_preset = 0;
+                                self.fps = 30;
+                            }
+                            if ui.selectable_label(self.recording_preset == 1, "Balanced").clicked() {
+                                self.recording_preset = 1;
+                                self.fps = 60;
+                            }
+                            if ui.selectable_label(self.recording_preset == 2, "Higher quality").clicked() {
+                                self.recording_preset = 2;
+                                self.fps = 60;
+                            }
+                        });
+                        ui.small(match self.recording_preset {
+                            0 => "30 FPS target • conservative bitrate • best starting point for reducing recorder overhead.",
+                            1 => "60 FPS target • moderate bitrate • use only if the game remains smooth.",
+                            _ => "60 FPS target • higher bitrate • larger files; this does not improve the game's frame rate.",
+                        });
                         ui.horizontal(|ui| {
-                            ui.label("Capture rate (game-safe default: 30)");
-                            ui.selectable_value(&mut self.fps, 30, "30 FPS • lowest impact");
+                            ui.label("Capture rate (manual override)");
+                            ui.selectable_value(&mut self.fps, 30, "30 FPS");
                             ui.selectable_value(&mut self.fps, 60, "60 FPS");
                             ui.selectable_value(&mut self.fps, 120, "120 FPS");
                         });
@@ -1421,9 +1447,10 @@ impl eframe::App for LiteCapture {
                     });
                     ui.add_space(12.0);
                     egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
-                        ui.heading("Capture engine");
-                        ui.label("Windows Graphics Capture • Direct3D 11 • Media Foundation H.264");
-                        ui.label("Frames are sent directly from the GPU capture surface to Windows Media Foundation H.264. Hardware use depends on your Intel driver; lower capture FPS and resolution are the strongest ways to reduce encoder load.");
+                        ui.heading("Capture encoder");
+                        ui.label("Auto • Windows Media Foundation H.264 • hardware acceleration enabled");
+                        ui.label("Windows selects a compatible hardware encoder when available (for example, Intel Quick Sync on supported Intel systems). This capture backend does not expose reliable per-vendor NVENC / AMF / QSV forcing. The app keeps frames on the Direct3D surface path instead of copying every frame through CPU memory.");
+                        ui.label("For the lowest game impact, use Lowest impact at 30 FPS and reduce the capture resolution if needed. Bitrate mostly changes file size and image quality; capture FPS and resolution have the largest effect on processing load.");
                     });
                 }
                 Page::Keybinds => {
