@@ -1,0 +1,52 @@
+name: Build Windows app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install FFmpeg
+        shell: pwsh
+        run: choco install ffmpeg --yes --no-progress
+
+      - name: Build release executable
+        run: cargo build --release
+
+      - name: Stage app and FFmpeg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          Copy-Item target/release/litecapture.exe staging/
+          $ffmpeg = (Get-Command ffmpeg.exe).Source
+          Copy-Item $ffmpeg staging/
+          Set-Content -Path staging/README.txt -Value @"
+          Lite Recorder prototype
+          Run litecapture.exe. FFmpeg is bundled in this folder.
+          This prototype currently records video only; desktop audio is not implemented.
+          Capture uses FFmpeg gdigrab and CPU x264. It is not yet optimized for minimum FPS impact.
+          "@
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: Compress-Archive -Path staging/* -DestinationPath LiteRecorder-Windows-x64.zip
+
+      - name: Upload portable build
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiteRecorder-Windows-x64
+          path: LiteRecorder-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
