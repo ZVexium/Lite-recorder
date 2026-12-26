@@ -20,6 +20,85 @@ enum Page { Home, Sources, Recording, Files, Settings, Keybinds }
 #[derive(Clone)]
 struct RunningApp { title: String, process: String, pid: u32 }
 
+
+#[cfg(windows)]
+mod win_windows {
+    use super::RunningApp;
+    use std::{ffi::c_void, path::Path};
+
+    type Hwnd = *mut c_void;
+    type Bool = i32;
+    type Lparam = isize;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(callback: Option<unsafe extern "system" fn(Hwnd, Lparam) -> Bool>, lparam: Lparam) -> Bool;
+        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: Bool, process_id: u32) -> Hwnd;
+        fn QueryFullProcessImageNameW(process: Hwnd, flags: u32, exe_name: *mut u16, size: *mut u32) -> Bool;
+        fn CloseHandle(handle: Hwnd) -> Bool;
+    }
+
+    fn process_name(pid: u32) -> String {
+        unsafe {
+            let handle = OpenProcess(0x1000, 0, pid);
+            if handle.is_null() { return format!("PID {pid}"); }
+            let mut buffer = vec![0u16; 32768];
+            let mut size = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
+            let _ = CloseHandle(handle);
+            if ok == 0 { return format!("PID {pid}"); }
+            let full = String::from_utf16_lossy(&buffer[..size as usize]);
+            Path::new(&full).file_stem().and_then(|v| v.to_str())
+                .unwrap_or("Application").to_string()
+        }
+    }
+
+    unsafe extern "system" fn enum_window(hwnd: Hwnd, data_ptr: Lparam) -> Bool {
+        if unsafe { IsWindowVisible(hwnd) } == 0 { return 1; }
+        let mut title_buffer = [0u16; 1024];
+        let length = unsafe { GetWindowTextW(hwnd, title_buffer.as_mut_ptr(), title_buffer.len() as i32) };
+        if length <= 0 { return 1; }
+        let title = String::from_utf16_lossy(&title_buffer[..length as usize]).trim().to_string();
+        if title.is_empty() { return 1; }
+
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid); }
+        if pid == 0 { return 1; }
+
+        let apps = unsafe { &mut *(data_ptr as *mut Vec<RunningApp>) };
+        apps.push(RunningApp { title, process: process_name(pid), pid });
+        1
+    }
+
+    pub fn list_windows() -> Vec<RunningApp> {
+        let mut apps = Vec::<RunningApp>::new();
+        unsafe { EnumWindows(Some(enum_window), &mut apps as *mut Vec<RunningApp> as Lparam); }
+        apps.sort_by(|a, b| a.process.to_lowercase().cmp(&b.process.to_lowercase()));
+        apps.dedup_by(|a, b| a.pid == b.pid && a.title == b.title);
+        apps
+    }
+
+    pub fn virtual_screen() -> (i32, i32, u32, u32) {
+        unsafe {
+            let x = GetSystemMetrics(76);
+            let y = GetSystemMetrics(77);
+            let mut width = GetSystemMetrics(78);
+            let mut height = GetSystemMetrics(79);
+            if width <= 0 { width = GetSystemMetrics(0); }
+            if height <= 0 { height = GetSystemMetrics(1); }
+            (x, y, width.max(1) as u32, height.max(1) as u32)
+        }
+    }
+}
+
 struct LiteCapture {
     page: Page,
     apps: Vec<RunningApp>,
@@ -88,34 +167,23 @@ impl LiteCapture {
     }
 
     fn refresh_apps(&mut self) {
-        let script = r#"Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -ne '' } | Select-Object ProcessName,Id,MainWindowTitle | ConvertTo-Json -Compress"#;
         let previous_pid = self.selected.and_then(|i| self.apps.get(i).map(|a| a.pid));
-        let result = Command::new("powershell.exe")
-            .creation_flags(0x08000000)
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-            .stdout(Stdio::piped()).stderr(Stdio::null()).output();
-        let mut found = Vec::new();
-        if let Ok(output) = result {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-                let entries = value.as_array().cloned().unwrap_or_else(|| {
-                    if value.is_object() { vec![value] } else { Vec::new() }
-                });
-                for item in entries {
-                    let title = item.get("MainWindowTitle").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                    if title.is_empty() { continue; }
-                    let process = item.get("ProcessName").and_then(|v| v.as_str()).unwrap_or("Application").to_string();
-                    let pid = item.get("Id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    found.push(RunningApp { title, process, pid });
-                }
-            }
-        }
-        found.sort_by(|a,b| a.process.to_lowercase().cmp(&b.process.to_lowercase()));
-        found.dedup_by(|a,b| a.pid == b.pid);
+        #[cfg(windows)]
+        let found = win_windows::list_windows();
+        #[cfg(not(windows))]
+        let found: Vec<RunningApp> = Vec::new();
+
         self.apps = found;
         self.selected = previous_pid.and_then(|pid| self.apps.iter().position(|a| a.pid == pid))
             .or_else(|| if self.apps.is_empty() { None } else { Some(0) });
         self.last_app_refresh = Instant::now();
-        if self.recording.is_none() { self.status = format!("Found {} visible app window(s).", self.apps.len()); }
+        if self.recording.is_none() {
+            self.status = if self.apps.is_empty() {
+                "No titled app windows found. Desktop capture is still available.".into()
+            } else {
+                format!("Detected {} open window(s).", self.apps.len())
+            };
+        }
     }
 
     fn refresh_files(&mut self) {
@@ -133,40 +201,79 @@ impl LiteCapture {
 
     fn start(&mut self, desktop: bool) {
         if self.recording.is_some() { return; }
+
         let target = if desktop {
             "desktop".to_string()
         } else if let Some(i) = self.selected {
             self.apps.get(i).map(|a| format!("title={}", a.title)).unwrap_or_default()
-        } else { String::new() };
+        } else {
+            String::new()
+        };
+
         if target.is_empty() {
-            self.status = "Select a running app in Sources first.".into();
+            self.status = "No app window is selected. Choose Desktop Capture or select a window below.".into();
             self.page = Page::Sources;
             return;
         }
+
         let _ = std::fs::create_dir_all(&self.output_dir);
         let output = self.output_file();
         let log_path = output.with_extension("log");
-        let log_file = std::fs::File::create(&log_path).ok();
+        let log_file = match std::fs::File::create(&log_path) {
+            Ok(file) => file,
+            Err(e) => {
+                self.status = format!("Cannot create recording log in {}: {e}", self.output_dir.display());
+                return;
+            }
+        };
+
         let mut cmd = Command::new(&self.ffmpeg);
         cmd.creation_flags(0x08000000);
-        cmd.args(["-hide_banner", "-loglevel", "warning", "-y", "-f", "gdigrab",
+        cmd.args([
+            "-hide_banner", "-loglevel", "info", "-y",
+            "-f", "gdigrab",
             "-framerate", if self.fps == 60 { "60" } else { "30" },
             "-draw_mouse", if self.show_cursor { "1" } else { "0" },
-            "-i", &target, "-an", "-c:v", "libx264", "-preset", "ultrafast",
-            "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
-        cmd.arg(&output).stdin(Stdio::piped()).stdout(Stdio::null())
-            .stderr(log_file.map(Stdio::from).unwrap_or_else(Stdio::null));
+        ]);
+
+        // For desktop mode explicitly capture the full virtual desktop, including
+        // monitors arranged to the left or above the primary display.
+        if desktop {
+            #[cfg(windows)]
+            let (x, y, width, height) = win_windows::virtual_screen();
+            #[cfg(not(windows))]
+            let (x, y, width, height) = (0, 0, 1920, 1080);
+
+            cmd.arg("-offset_x").arg(x.to_string())
+                .arg("-offset_y").arg(y.to_string())
+                .arg("-video_size").arg(format!("{width}x{height}"));
+        }
+
+        cmd.arg("-i").arg(&target)
+            .args([
+                "-an", "-c:v", "libx264", "-preset", "ultrafast",
+                "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart",
+            ])
+            .arg(&output)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file));
+
         match cmd.spawn() {
             Ok(child) => {
                 self.last_file = Some(output.clone());
                 self.last_log = Some(log_path);
                 self.recording = Some(child);
-                self.status = if self.audio_enabled {
-                    "Recording video. Desktop audio is not available in this build.".into()
-                } else { "Recording started.".into() };
+                self.status = if desktop {
+                    format!("Starting full desktop capture ({})…", output.file_name().unwrap_or_default().to_string_lossy())
+                } else {
+                    format!("Starting {}…", self.apps.get(self.selected.unwrap_or(usize::MAX))
+                        .map(|a| a.title.as_str()).unwrap_or("selected window"))
+                };
                 self.page = Page::Recording;
             }
-            Err(e) => self.status = format!("Could not start FFmpeg: {e}"),
+            Err(e) => self.status = format!("Could not launch FFmpeg at '{}': {e}", self.ffmpeg),
         }
     }
 
@@ -212,16 +319,26 @@ impl eframe::App for LiteCapture {
                 }
             }
         }
-        if toggle { if self.recording.is_some() { self.stop(); } else { self.start(false); } }
+        if toggle {
+            if self.recording.is_some() {
+                self.stop();
+            } else if self.selected.is_some() {
+                self.start(false);
+            } else {
+                self.start(true);
+            }
+        }
         if stop_now { self.stop(); }
         if self.last_app_refresh.elapsed() >= Duration::from_secs(3) {
+            let active_status = self.recording.is_some();
             self.refresh_apps();
+            if active_status { self.status = "Recording in progress.".into(); }
         }
         if let Some(child) = self.recording.as_mut() {
             if let Ok(Some(exit)) = child.try_wait() {
                 self.recording = None;
                 let detail = self.last_log.as_ref().and_then(|p| std::fs::read_to_string(p).ok())
-                    .map(|v| v.chars().rev().take(900).collect::<String>().chars().rev().collect::<String>())
+                    .map(|v| v.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
                     .filter(|v| !v.trim().is_empty());
                 self.status = detail.map(|v| format!("FFmpeg stopped ({exit}). Details: {v}"))
                     .unwrap_or_else(|| format!("FFmpeg stopped unexpectedly ({exit}). Check the recording log."));
