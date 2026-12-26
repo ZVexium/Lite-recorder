@@ -1,0 +1,10 @@
+[package]
+name = "litecapture"
+version = "0.1.0"
+edition = "2021"
+description = "A lightweight Windows recording frontend for FFmpeg"
+
+[dependencies]
+eframe = "0.29"
+global-hotkey = "0.6"
+rfd = "0.15"
