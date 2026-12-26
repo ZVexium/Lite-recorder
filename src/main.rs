@@ -346,9 +346,10 @@ impl eframe::App for LiteCapture {
             }
         }
 
-        egui::TopBottomPanel::top("topbar").frame(egui::Frame::default().fill(egui::Color32::from_rgb(20, 25, 38)).inner_margin(egui::Margin::same(14.0))).show(ctx, |ui| {
+        egui::TopBottomPanel::top("topbar").frame(egui::Frame::default().fill(egui::Color32::from_rgb(13, 18, 29)).inner_margin(egui::Margin::same(16.0))).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("◉ LITE RECORDER");
+                ui.colored_label(egui::Color32::from_rgb(91, 190, 255), egui::RichText::new("◈ LITE").strong().size(19.0));
+                ui.label(egui::RichText::new("RECORDER").strong().size(19.0));
                 ui.separator();
                 if self.recording.is_some() {
                     ui.colored_label(egui::Color32::LIGHT_RED, "● RECORDING");
@@ -359,7 +360,7 @@ impl eframe::App for LiteCapture {
             });
         });
 
-        egui::SidePanel::left("sidebar").exact_width(190.0).frame(egui::Frame::default().fill(egui::Color32::from_rgb(24, 29, 43)).inner_margin(egui::Margin::same(14.0))).show(ctx, |ui| {
+        egui::SidePanel::left("sidebar").exact_width(205.0).frame(egui::Frame::default().fill(egui::Color32::from_rgb(18, 24, 38)).inner_margin(egui::Margin::same(16.0))).show(ctx, |ui| {
             ui.add_space(12.0);
             ui.label("WORKSPACE");
             ui.add_space(6.0);
@@ -375,151 +376,327 @@ impl eframe::App for LiteCapture {
             if Self::nav_button(ui,self.page==Page::Keybinds,"⌨","Keybinds") { self.page=Page::Keybinds; }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.separator();
-                ui.small("Lite Recorder • Early build");
+                ui.small("LITE RECORDER  •  WINDOWS");
                 ui.small("F9  Start / stop");
                 ui.small("F10  Stop");
             });
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(12.0);
             match self.page {
                 Page::Home => {
-                    ui.heading("Welcome to Lite Recorder");
-                    ui.label("Your lightweight recording workspace");
-                    ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label("RECORDING STATUS");
-                            ui.heading(if self.recording.is_some() { "Recording" } else { "Ready to record" });
-                            ui.label(&self.status);
-                            ui.add_space(8.0);
-                            if self.recording.is_some() {
-                                if ui.button("■  Stop recording").clicked() { self.stop(); }
+                            ui.label(egui::RichText::new("YOUR CAPTURE STUDIO")
+                                .small().strong().color(egui::Color32::from_rgb(91, 190, 255)));
+                            ui.heading(egui::RichText::new("What are we recording today?").size(27.0).strong());
+                            ui.label("Choose a screen or an open app. No window title typing.");
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (label, color) = if self.recording.is_some() {
+                                ("● LIVE", egui::Color32::from_rgb(255, 91, 108))
                             } else {
-                                if ui.button("●  Start desktop recording").clicked() { self.start(true); }
-                                if ui.button("Choose an app to record").clicked() { self.page=Page::Sources; }
-                            }
+                                ("● READY", egui::Color32::from_rgb(81, 204, 154))
+                            };
+                            ui.colored_label(color, egui::RichText::new(label).strong());
                         });
                     });
-                    ui.add_space(24.0);
-                    ui.heading("Quick actions");
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("＋ Refresh app list").clicked() { self.refresh_apps(); }
-                        if ui.button("Open recordings").clicked() { self.page=Page::Files; self.refresh_files(); }
-                        if ui.button("Recording settings").clicked() { self.page=Page::Settings; }
+
+                    ui.add_space(20.0);
+                    ui.columns(2, |columns| {
+                        egui::Frame::group(columns[0].style())
+                            .fill(egui::Color32::from_rgb(22, 43, 65))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(43, 104, 151)))
+                            .inner_margin(egui::Margin::same(18.0))
+                            .show(&mut columns[0], |ui| {
+                                ui.colored_label(egui::Color32::from_rgb(98, 199, 255), "DISPLAY CAPTURE");
+                                ui.add_space(5.0);
+                                ui.heading(egui::RichText::new("Entire desktop").size(22.0));
+                                ui.label("Capture your full virtual desktop, including connected monitors.");
+                                ui.add_space(14.0);
+                                if ui.add_sized([ui.available_width(), 42.0],
+                                    egui::Button::new(egui::RichText::new("●  Record entire desktop").strong())).clicked() {
+                                    self.start(true);
+                                }
+                                ui.small("Works even when no app window is selected.");
+                            });
+
+                        egui::Frame::group(columns[1].style())
+                            .fill(egui::Color32::from_rgb(35, 34, 64))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(91, 82, 156)))
+                            .inner_margin(egui::Margin::same(18.0))
+                            .show(&mut columns[1], |ui| {
+                                ui.colored_label(egui::Color32::from_rgb(174, 157, 255), "WINDOW CAPTURE");
+                                ui.add_space(5.0);
+                                ui.heading(egui::RichText::new("A running app").size(22.0));
+                                ui.label(format!("{} visible app windows detected.", self.apps.len()));
+                                ui.add_space(14.0);
+                                if ui.add_sized([ui.available_width(), 42.0],
+                                    egui::Button::new(egui::RichText::new("▣  Choose an app").strong())).clicked() {
+                                    self.page = Page::Sources;
+                                }
+                                ui.small("Automatically lists open windows. No manual title entry.");
+                            });
                     });
-                    ui.add_space(18.0);
+
+                    ui.add_space(20.0);
+                    ui.columns(2, |columns| {
+                        egui::Frame::group(columns[0].style())
+                            .inner_margin(egui::Margin::same(15.0))
+                            .show(&mut columns[0], |ui| {
+                                ui.label(egui::RichText::new("SESSION STATUS").small().strong()
+                                    .color(egui::Color32::from_rgb(153, 169, 192)));
+                                ui.add_space(5.0);
+                                ui.heading(if self.recording.is_some() { "Recording in progress" } else { "Ready when you are" });
+                                ui.label(&self.status);
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if self.recording.is_some() {
+                                        if ui.button("■  Stop and save").clicked() { self.stop(); }
+                                    } else {
+                                        if ui.button("Open recording settings").clicked() { self.page = Page::Settings; }
+                                        if ui.button("View recordings").clicked() { self.page = Page::Files; }
+                                    }
+                                });
+                            });
+                        egui::Frame::group(columns[1].style())
+                            .inner_margin(egui::Margin::same(15.0))
+                            .show(&mut columns[1], |ui| {
+                                ui.label(egui::RichText::new("LIBRARY").small().strong()
+                                    .color(egui::Color32::from_rgb(153, 169, 192)));
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.heading(egui::RichText::new(self.files.len().to_string()).size(28.0));
+                                        ui.label("Saved videos");
+                                    });
+                                    ui.separator();
+                                    ui.vertical(|ui| {
+                                        ui.heading(egui::RichText::new(self.apps.len().to_string()).size(28.0));
+                                        ui.label("Open windows");
+                                    });
+                                });
+                                if ui.button("↗  Browse recording folder").clicked() {
+                                    let _ = Command::new("explorer.exe").arg(&self.output_dir).creation_flags(0x08000000).spawn();
+                                }
+                            });
+                    });
+
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        ui.group(|ui| { ui.strong(format!("{}", self.apps.len())); ui.label("Open app windows"); });
-                        ui.group(|ui| { ui.strong(format!("{}", self.files.len())); ui.label("Saved recordings"); });
+                        ui.heading("Recent recordings");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.link("See all").clicked() { self.page = Page::Files; }
+                        });
                     });
-                    ui.add_space(12.0);
-                    ui.heading("Recently recorded");
-                    for path in self.files.iter().take(4) { ui.label(path.file_name().unwrap_or_default().to_string_lossy()); }
-                    if self.files.is_empty() { ui.weak("Your recordings will appear here."); }
+                    if self.files.is_empty() {
+                        ui.label(egui::RichText::new("Your recorded videos will appear here.").weak());
+                    } else {
+                        for path in self.files.iter().take(3) {
+                            ui.horizontal(|ui| {
+                                ui.label("▤");
+                                ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+                            });
+                        }
+                    }
                 }
                 Page::Sources => {
-                    ui.heading("Sources");
-                    ui.label("Choose an open application window. This list refreshes automatically every 3 seconds.");
+                    ui.label(egui::RichText::new("CAPTURE SOURCES").small().strong()
+                        .color(egui::Color32::from_rgb(91, 190, 255)));
+                    ui.heading(egui::RichText::new("Choose what to capture").size(26.0));
+                    ui.label("Desktop capture is independent from the app list. It never requires a selected window.");
+                    ui.add_space(14.0);
+                    egui::Frame::group(ui.style())
+                        .fill(egui::Color32::from_rgb(22, 43, 65))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(43, 104, 151)))
+                        .inner_margin(egui::Margin::same(16.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.heading("Entire desktop");
+                                    ui.label("All monitors in your Windows virtual desktop.");
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("●  Record desktop").clicked() { self.start(true); }
+                                });
+                            });
+                        });
+
+                    ui.add_space(16.0);
                     ui.horizontal(|ui| {
-                        if ui.button("↻ Refresh running apps").clicked() { self.refresh_apps(); }
-                        if ui.button("Capture entire desktop").clicked() { self.start(true); }
+                        ui.heading("Open app windows");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("↻  Scan now").clicked() { self.refresh_apps(); }
+                        });
                     });
-                    ui.add_space(12.0);
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for (i, app) in self.apps.iter().enumerate() {
-                            let selected = self.selected == Some(i);
-                            let text = format!("▣  {}     {}   •   PID {}", app.process, app.title, app.pid);
-                            if ui.selectable_label(selected, text).clicked() { self.selected=Some(i); }
+                    ui.label(format!("{} window(s) found • list refreshes automatically", self.apps.len()));
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                        if self.apps.is_empty() {
+                            egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
+                                ui.heading("No titled app windows detected");
+                                ui.label("Open a normal desktop app and press Scan now. Some exclusive-fullscreen games and protected windows may not expose a normal title.");
+                                ui.label("You can still record the entire desktop using the button above.");
+                            });
+                        } else {
+                            for i in 0..self.apps.len() {
+                                let app = self.apps[i].clone();
+                                let selected = self.selected == Some(i);
+                                egui::Frame::group(ui.style())
+                                    .fill(if selected { egui::Color32::from_rgb(27, 56, 78) } else { egui::Color32::from_rgb(25, 31, 46) })
+                                    .inner_margin(egui::Margin::same(10.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.strong(&app.title);
+                                                ui.label(egui::RichText::new(format!("{}  •  PID {}", app.process, app.pid)).small().weak());
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui.selectable_label(selected, if selected { "Selected" } else { "Select" }).clicked() {
+                                                    self.selected = Some(i);
+                                                }
+                                            });
+                                        });
+                                    });
+                            }
                         }
                     });
+
                     ui.add_space(12.0);
-                    if let Some(i)=self.selected {
-                        if let Some(app)=self.apps.get(i) {
-                            ui.label(format!("Selected: {} — {}",app.process,app.title));
-                            if ui.button("●  Record selected app").clicked() { self.start(false); }
-                        }
-                    } else { ui.label("No visible application windows detected. Refresh after opening a game or app."); }
+                    let selected_title = self.selected.and_then(|i| self.apps.get(i).map(|a| a.title.clone()));
+                    if let Some(title) = selected_title {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Selected: {title}"));
+                            if ui.button("●  Record selected window").clicked() { self.start(false); }
+                        });
+                    }
                 }
                 Page::Recording => {
-                    ui.heading("Recording");
-                    ui.label("Control your current capture");
+                    ui.label(egui::RichText::new("SESSION CONTROL").small().strong()
+                        .color(egui::Color32::from_rgb(91, 190, 255)));
+                    ui.heading(egui::RichText::new("Recording").size(26.0));
+                    ui.add_space(12.0);
+                    egui::Frame::group(ui.style())
+                        .fill(if self.recording.is_some() { egui::Color32::from_rgb(56, 29, 43) } else { egui::Color32::from_rgb(25, 34, 49) })
+                        .inner_margin(egui::Margin::same(22.0))
+                        .show(ui, |ui| {
+                            if self.recording.is_some() {
+                                ui.colored_label(egui::Color32::from_rgb(255, 106, 125), "●  CAPTURE ACTIVE");
+                                ui.heading("Your recording is running");
+                                ui.label("Press Stop and save to finalise the MP4.");
+                                if ui.add_sized([220.0, 42.0], egui::Button::new("■  Stop and save")).clicked() { self.stop(); }
+                            } else {
+                                ui.colored_label(egui::Color32::from_rgb(91, 204, 154), "●  READY");
+                                ui.heading("Nothing is recording");
+                                ui.label("Choose an app or record the full desktop.");
+                                ui.horizontal(|ui| {
+                                    if ui.button("Record desktop").clicked() { self.start(true); }
+                                    if ui.button("Choose app").clicked() { self.page = Page::Sources; }
+                                });
+                            }
+                            ui.separator();
+                            ui.label(&self.status);
+                        });
                     ui.add_space(18.0);
-                    if self.recording.is_some() {
-                        ui.colored_label(egui::Color32::LIGHT_RED,"● RECORDING IN PROGRESS");
-                        if ui.button("■  Stop recording  (F10)").clicked() { self.stop(); }
-                    } else {
-                        ui.label("Nothing is recording right now.");
-                        if ui.button("Select an app").clicked() { self.page=Page::Sources; }
-                    }
-                    ui.separator();
-                    ui.label("F9 — Start / stop   •   F10 — Stop");
-                    ui.label(&self.status);
-                    ui.add_space(16.0);
                     ui.heading("Post-processing");
-                    ui.horizontal(|ui| {
-                        if ui.button("Resize to 1080p").clicked() { self.resize_last(1920,1080); }
-                        if ui.button("Resize to 1440p").clicked() { self.resize_last(2560,1440); }
-                        if ui.button("Resize to 4K").clicked() { self.resize_last(3840,2160); }
+                    ui.label("Resize a completed recording after capture. This does not run while you record.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("1080p").clicked() { self.resize_last(1920,1080); }
+                        if ui.button("1440p").clicked() { self.resize_last(2560,1440); }
+                        if ui.button("4K").clicked() { self.resize_last(3840,2160); }
                     });
                     ui.small("Lanczos resizing changes dimensions; it cannot recreate detail missing from the source.");
                 }
                 Page::Files => {
-                    ui.heading("Recordings");
+                    ui.label(egui::RichText::new("VIDEO LIBRARY").small().strong()
+                        .color(egui::Color32::from_rgb(91, 190, 255)));
+                    ui.heading(egui::RichText::new("Your recordings").size(26.0));
                     ui.horizontal(|ui| {
                         ui.label(self.output_dir.display().to_string());
                         if ui.button("Change folder").clicked() {
-                            if let Some(p)=rfd::FileDialog::new().pick_folder() { self.output_dir=p; self.refresh_files(); }
+                            if let Some(p) = rfd::FileDialog::new().pick_folder() { self.output_dir = p; self.refresh_files(); }
                         }
                         if ui.button("Refresh").clicked() { self.refresh_files(); }
+                        if ui.button("Open folder").clicked() {
+                            let _ = Command::new("explorer.exe").arg(&self.output_dir).creation_flags(0x08000000).spawn();
+                        }
                     });
                     ui.separator();
-                    egui::ScrollArea::vertical().show(ui,|ui| {
-                        for path in &self.files {
-                            ui.horizontal(|ui| {
-                                ui.label("▤");
-                                ui.label(path.file_name().unwrap_or_default().to_string_lossy());
-                                if ui.button("Show in folder").clicked() {
-                                    let _=Command::new("explorer.exe").arg("/select,").arg(path).spawn();
-                                }
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for path in self.files.clone() {
+                            egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("▤");
+                                    ui.vertical(|ui| {
+                                        ui.strong(path.file_name().unwrap_or_default().to_string_lossy());
+                                        ui.label(egui::RichText::new(path.display().to_string()).small().weak());
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button("Show in folder").clicked() {
+                                            let _ = Command::new("explorer.exe").arg("/select,").arg(&path).creation_flags(0x08000000).spawn();
+                                        }
+                                    });
+                                });
                             });
                         }
+                        if self.files.is_empty() { ui.label("No recordings found yet. Start a capture to build your library."); }
                     });
-                    if self.files.is_empty() { ui.label("No MP4 recordings found in this folder yet."); }
                 }
                 Page::Settings => {
-                    ui.heading("Settings");
-                    ui.label("Capture");
-                    ui.horizontal(|ui| {
-                        ui.label("Frame rate");
-                        ui.selectable_value(&mut self.fps,30,"30 FPS");
-                        ui.selectable_value(&mut self.fps,60,"60 FPS");
+                    ui.label(egui::RichText::new("PREFERENCES").small().strong()
+                        .color(egui::Color32::from_rgb(91, 190, 255)));
+                    ui.heading(egui::RichText::new("Recording settings").size(26.0));
+                    ui.add_space(12.0);
+                    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
+                        ui.heading("Video");
+                        ui.horizontal(|ui| {
+                            ui.label("Frame rate");
+                            ui.selectable_value(&mut self.fps, 30, "30 FPS");
+                            ui.selectable_value(&mut self.fps, 60, "60 FPS");
+                        });
+                        ui.checkbox(&mut self.show_cursor, "Capture mouse cursor");
+                        ui.add_enabled(false, egui::Checkbox::new(&mut self.audio_enabled, "Desktop audio loopback (coming soon)"));
                     });
-                    ui.checkbox(&mut self.show_cursor,"Capture mouse cursor");
-                    ui.checkbox(&mut self.audio_enabled,"Record desktop audio (not implemented yet)");
-                    ui.separator();
-                    ui.label("Output");
-                    ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
+                        ui.heading("Save location");
                         ui.label(self.output_dir.display().to_string());
-                        if ui.button("Browse…").clicked() {
-                            if let Some(p)=rfd::FileDialog::new().pick_folder() { self.output_dir=p; let _=std::fs::create_dir_all(&self.output_dir); self.refresh_files(); }
+                        if ui.button("Choose recording folder…").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                                self.output_dir = p;
+                                let _ = std::fs::create_dir_all(&self.output_dir);
+                                self.refresh_files();
+                            }
                         }
                     });
-                    ui.separator();
-                    ui.label("Encoder: CPU x264 ultrafast (prototype)");
-                    ui.label("Capture backend: FFmpeg gdigrab (prototype)");
-                    ui.label("Hardware encoding and Windows Graphics Capture are planned improvements.");
+                    ui.add_space(12.0);
+                    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
+                        ui.heading("Capture engine");
+                        ui.label("FFmpeg gdigrab • CPU x264 ultrafast");
+                        ui.label("Compatibility capture path; hardware encoding and Windows Graphics Capture are not implemented yet.");
+                    });
                 }
                 Page::Keybinds => {
-                    ui.heading("Keybinds");
-                    ui.label("Global shortcuts");
-                    ui.separator();
-                    ui.horizontal(|ui| { ui.label("Start / Stop toggle"); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.strong("F9");}); });
-                    ui.horizontal(|ui| { ui.label("Stop recording"); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.strong("F10");}); });
-                    ui.separator();
-                    ui.label("F9 starts or stops the selected capture. F10 safely finalises and stops it.");
+                    ui.label(egui::RichText::new("SHORTCUTS").small().strong()
+                        .color(egui::Color32::from_rgb(91, 190, 255)));
+                    ui.heading(egui::RichText::new("Keyboard controls").size(26.0));
+                    ui.add_space(12.0);
+                    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| { ui.strong("Start / stop"); ui.label("Starts the selected window, or desktop when none is selected."); });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.heading("F9"); });
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| { ui.strong("Stop and save"); ui.label("Finalises the current MP4 recording."); });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.heading("F10"); });
+                        });
+                    });
                 }
             }
+            ui.add_space(18.0);
         });
         ctx.request_repaint_after(std::time::Duration::from_millis(150));
     }
@@ -528,17 +705,19 @@ impl eframe::App for LiteCapture {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0,700.0])
-            .with_min_inner_size([820.0,580.0]),
+            .with_inner_size([1180.0,780.0])
+            .with_min_inner_size([940.0,640.0]),
         ..Default::default()
     };
     eframe::run_native("Lite Recorder",options,Box::new(|cc| {
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(17, 22, 34);
+        visuals.panel_fill = egui::Color32::from_rgb(15, 21, 33);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(11, 15, 25);
         visuals.window_fill = egui::Color32::from_rgb(23, 29, 44);
-        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(35, 44, 63);
-        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(49, 76, 112);
-        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(42, 112, 174);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 47, 67);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(219, 230, 245));
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(48, 92, 132);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(29, 136, 201);
         visuals.selection.bg_fill = egui::Color32::from_rgb(35, 116, 190);
         cc.egui_ctx.set_visuals(visuals);
         Ok(Box::new(LiteCapture::new()))
