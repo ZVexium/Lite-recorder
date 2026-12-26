@@ -1,0 +1,1 @@
+Build the Windows Graphics Capture implementation with 120 FPS capture target, measured encoder-delivered FPS, optional 8K scale export, optional 240 FPS motion interpolation, cursor off by default, and MP4 fast-start remux after stop.
