@@ -9,7 +9,9 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
-    time::{SystemTime, UNIX_EPOCH},
+    io::Write,
+    os::windows::process::CommandExt,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -32,6 +34,8 @@ struct LiteCapture {
     f9_id: u32,
     f10_id: u32,
     last_file: Option<PathBuf>,
+    last_log: Option<PathBuf>,
+    last_app_refresh: Instant,
     files: Vec<PathBuf>,
     audio_enabled: bool,
     show_cursor: bool,
@@ -71,6 +75,8 @@ impl LiteCapture {
             _hotkey_manager: manager,
             f9_id, f10_id,
             last_file: None,
+            last_log: None,
+            last_app_refresh: Instant::now(),
             files: Vec::new(),
             audio_enabled: false,
             show_cursor: true,
@@ -83,7 +89,9 @@ impl LiteCapture {
 
     fn refresh_apps(&mut self) {
         let script = r#"Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -ne '' } | Select-Object ProcessName,Id,MainWindowTitle | ConvertTo-Json -Compress"#;
+        let previous_pid = self.selected.and_then(|i| self.apps.get(i).map(|a| a.pid));
         let result = Command::new("powershell.exe")
+            .creation_flags(0x08000000)
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
             .stdout(Stdio::piped()).stderr(Stdio::null()).output();
         let mut found = Vec::new();
@@ -104,10 +112,10 @@ impl LiteCapture {
         found.sort_by(|a,b| a.process.to_lowercase().cmp(&b.process.to_lowercase()));
         found.dedup_by(|a,b| a.pid == b.pid);
         self.apps = found;
-        if self.selected.map(|i| i >= self.apps.len()).unwrap_or(true) {
-            self.selected = if self.apps.is_empty() { None } else { Some(0) };
-        }
-        self.status = format!("Found {} visible app window(s).", self.apps.len());
+        self.selected = previous_pid.and_then(|pid| self.apps.iter().position(|a| a.pid == pid))
+            .or_else(|| if self.apps.is_empty() { None } else { Some(0) });
+        self.last_app_refresh = Instant::now();
+        if self.recording.is_none() { self.status = format!("Found {} visible app window(s).", self.apps.len()); }
     }
 
     fn refresh_files(&mut self) {
@@ -137,16 +145,21 @@ impl LiteCapture {
         }
         let _ = std::fs::create_dir_all(&self.output_dir);
         let output = self.output_file();
+        let log_path = output.with_extension("log");
+        let log_file = std::fs::File::create(&log_path).ok();
         let mut cmd = Command::new(&self.ffmpeg);
-        cmd.args(["-hide_banner", "-y", "-f", "gdigrab",
+        cmd.creation_flags(0x08000000);
+        cmd.args(["-hide_banner", "-loglevel", "warning", "-y", "-f", "gdigrab",
             "-framerate", if self.fps == 60 { "60" } else { "30" },
             "-draw_mouse", if self.show_cursor { "1" } else { "0" },
             "-i", &target, "-an", "-c:v", "libx264", "-preset", "ultrafast",
             "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
-        cmd.arg(&output).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.arg(&output).stdin(Stdio::piped()).stdout(Stdio::null())
+            .stderr(log_file.map(Stdio::from).unwrap_or_else(Stdio::null));
         match cmd.spawn() {
             Ok(child) => {
                 self.last_file = Some(output.clone());
+                self.last_log = Some(log_path);
                 self.recording = Some(child);
                 self.status = if self.audio_enabled {
                     "Recording video. Desktop audio is not available in this build.".into()
@@ -159,9 +172,12 @@ impl LiteCapture {
 
     fn stop(&mut self) {
         if let Some(mut child) = self.recording.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-            self.status = "Recording process stopped. Check the file before relying on it; graceful finalisation is still being improved.".into();
+            if let Some(mut input) = child.stdin.take() { let _ = input.write_all(b"q\\n"); let _ = input.flush(); }
+            match child.wait() {
+                Ok(status) if status.success() => self.status = "Recording saved and MP4 finalised successfully.".into(),
+                Ok(status) => self.status = format!("FFmpeg exited with {status}. Check the .log file beside the recording."),
+                Err(e) => self.status = format!("Could not finish recording: {e}"),
+            }
             self.refresh_files();
         }
     }
@@ -198,11 +214,22 @@ impl eframe::App for LiteCapture {
         }
         if toggle { if self.recording.is_some() { self.stop(); } else { self.start(false); } }
         if stop_now { self.stop(); }
+        if self.last_app_refresh.elapsed() >= Duration::from_secs(3) && self.recording.is_none() {
+            self.refresh_apps();
+        }
         if let Some(child) = self.recording.as_mut() {
-            if let Ok(Some(_)) = child.try_wait() { self.recording = None; self.status = "Recording process ended.".into(); self.refresh_files(); }
+            if let Ok(Some(exit)) = child.try_wait() {
+                self.recording = None;
+                let detail = self.last_log.as_ref().and_then(|p| std::fs::read_to_string(p).ok())
+                    .map(|v| v.chars().rev().take(900).collect::<String>().chars().rev().collect::<String>())
+                    .filter(|v| !v.trim().is_empty());
+                self.status = detail.map(|v| format!("FFmpeg stopped ({exit}). Details: {v}"))
+                    .unwrap_or_else(|| format!("FFmpeg stopped unexpectedly ({exit}). Check the recording log."));
+                self.refresh_files();
+            }
         }
 
-        egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
+        egui::TopBottomPanel::top("topbar").frame(egui::Frame::default().fill(egui::Color32::from_rgb(20, 25, 38)).inner_margin(egui::Margin::same(14.0))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("◉ LITE RECORDER");
                 ui.separator();
@@ -215,7 +242,7 @@ impl eframe::App for LiteCapture {
             });
         });
 
-        egui::SidePanel::left("sidebar").exact_width(174.0).show(ctx, |ui| {
+        egui::SidePanel::left("sidebar").exact_width(190.0).frame(egui::Frame::default().fill(egui::Color32::from_rgb(24, 29, 43)).inner_margin(egui::Margin::same(14.0))).show(ctx, |ui| {
             ui.add_space(12.0);
             ui.label("WORKSPACE");
             ui.add_space(6.0);
@@ -240,8 +267,8 @@ impl eframe::App for LiteCapture {
         egui::CentralPanel::default().show(ctx, |ui| {
             match self.page {
                 Page::Home => {
-                    ui.heading("Home");
-                    ui.label("Your recording workspace");
+                    ui.heading("Welcome to Lite Recorder");
+                    ui.label("Your lightweight recording workspace");
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
@@ -265,12 +292,18 @@ impl eframe::App for LiteCapture {
                         if ui.button("Recording settings").clicked() { self.page=Page::Settings; }
                     });
                     ui.add_space(18.0);
-                    ui.label(format!("Detected app windows: {}", self.apps.len()));
-                    ui.label(format!("Saved recordings: {}", self.files.len()));
+                    ui.horizontal(|ui| {
+                        ui.group(|ui| { ui.strong(format!("{}", self.apps.len())); ui.label("Open app windows"); });
+                        ui.group(|ui| { ui.strong(format!("{}", self.files.len())); ui.label("Saved recordings"); });
+                    });
+                    ui.add_space(12.0);
+                    ui.heading("Recently recorded");
+                    for path in self.files.iter().take(4) { ui.label(path.file_name().unwrap_or_default().to_string_lossy()); }
+                    if self.files.is_empty() { ui.weak("Your recordings will appear here."); }
                 }
                 Page::Sources => {
                     ui.heading("Sources");
-                    ui.label("Choose an open application window. No manual app title required.");
+                    ui.label("Choose an open application window. This list refreshes automatically every 3 seconds.");
                     ui.horizontal(|ui| {
                         if ui.button("↻ Refresh running apps").clicked() { self.refresh_apps(); }
                         if ui.button("Capture entire desktop").clicked() { self.start(true); }
@@ -367,7 +400,7 @@ impl eframe::App for LiteCapture {
                     ui.horizontal(|ui| { ui.label("Start / Stop toggle"); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.strong("F9");}); });
                     ui.horizontal(|ui| { ui.label("Stop recording"); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.strong("F10");}); });
                     ui.separator();
-                    ui.label("These shortcuts are fixed in this prototype. Custom shortcut editing is not wired yet.");
+                    ui.label("F9 starts or stops the selected capture. F10 safely finalises and stops it.");
                 }
             }
         });
