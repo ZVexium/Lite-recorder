@@ -1,0 +1,1 @@
+Lite Recorder full-desktop and native app-detection revision. See the latest Windows Actions build for the current artifact.
