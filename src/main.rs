@@ -715,22 +715,27 @@ Write-Output $exe.FullName
 
     fn stop(&mut self) {
         if let Some(control) = self.recording.take() {
-            // Finalise and preserve the original capture. No edit, resize or
-            // remux is launched automatically when recording stops.
-            let callback = control.callback();
-            let finalize_result = callback.lock().finish_encoder();
+            // Ask WGC to stop first. on_closed() finalises the Media Foundation
+            // encoder after the final frame callback, avoiding a finish/send race.
             let stop_result = control.stop();
+            let wait_result = control.wait();
             self.finish_capture_rate();
             self.capture_frames = None;
-            self.refresh_files();
-            match (finalize_result, stop_result) {
+            match (stop_result, wait_result) {
                 (Ok(()), Ok(())) => {
+                    self.refresh_files();
                     self.status = self.last_file.as_ref()
                         .map(|p| format!("Original recording saved: {}", p.file_name().unwrap_or_default().to_string_lossy()))
                         .unwrap_or_else(|| "Recording saved.".into());
                 }
-                (Err(e), _) => self.status = format!("Recording file may be incomplete: {e}"),
-                (_, Err(e)) => self.status = format!("Capture stopped with an error: {e}"),
+                (Err(e), _) => {
+                    self.refresh_files();
+                    self.status = format!("Capture stop failed; check the original file: {e}");
+                }
+                (_, Err(e)) => {
+                    self.refresh_files();
+                    self.status = format!("Capture finalisation failed; check the original file: {e}");
+                }
             }
         }
     }
