@@ -36,7 +36,7 @@ use windows_capture::{
 };
 
 #[derive(Clone, Copy, PartialEq)]
-enum Page { Home, Sources, Recording, Files, Settings, Keybinds }
+enum Page { Home, Sources, Recording, Editor, Files, Settings, Keybinds }
 
 #[derive(Clone)]
 struct RunningApp { title: String, process: String, pid: u32, hwnd: usize }
@@ -156,6 +156,7 @@ struct LiteCapture {
     ai_installing: bool,
     ai_install_status: String,
     ai_model: usize,
+    asphalt_caption: String,
 }
 
 impl LiteCapture {
@@ -216,6 +217,7 @@ impl LiteCapture {
             ai_installing: false,
             ai_install_status,
             ai_model: 0,
+            asphalt_caption: "LEAP OF FAITH!".into(),
         };
         let _ = std::fs::create_dir_all(&app.output_dir);
         app.refresh_apps();
@@ -847,6 +849,80 @@ Write-Output $exe.FullName
         }
     }
 
+    fn export_asphalt_preset(&mut self) {
+        let Some(input) = self.last_file.clone().filter(|p| p.is_file()) else {
+            self.status = "Record a video first, then apply the Asphalt Preset.".into();
+            return;
+        };
+        if self.export_running || self.recording.is_some() {
+            self.status = "Stop recording and finish the current export first.".into();
+            return;
+        }
+        let caption = self.asphalt_caption.trim().to_string();
+        if caption.is_empty() {
+            self.status = "Enter a caption for the Asphalt Preset.".into();
+            return;
+        }
+        let safe_caption = caption
+            .replace('\\', "\\\\")
+            .replace(':', "\\:")
+            .replace('\'', "\\'")
+            .replace('%', "\\%")
+            .replace(',', "\\,")
+            .replace('[', "\\[")
+            .replace(']', "\\]");
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        let stem = input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording");
+        let output = input.with_file_name(format!("{stem}_Asphalt-Short_{stamp}.mp4"));
+        let ffmpeg = self.ffmpeg.clone();
+        let (tx, rx) = mpsc::channel();
+        self.export_rx = Some(rx);
+        self.export_running = true;
+        self.status = "Rendering Asphalt Preset • vertical Shorts layout • 1080×1920…".into();
+
+        thread::spawn(move || {
+            let filter = format!(
+                "[0:v]split=2[game_src][lower_src];\\
+                 [game_src]scale=1080:1000:force_original_aspect_ratio=increase,crop=1080:1000,setsar=1[game];\\
+                 [lower_src]scale=1080:490:force_original_aspect_ratio=increase,crop=1080:490,boxblur=28:8,eq=brightness=-0.12[lower];\\
+                 color=c=black:s=1080x1920:r=30[canvas];\\
+                 [canvas][lower]overlay=0:1430[bg];\\
+                 [bg][game]overlay=0:430[layout];\\
+                 [layout]drawbox=x=0:y=1426:w=1080:h=4:color=white@0.65:t=fill,drawtext=fontfile='C\\\\:/Windows/Fonts/arialbd.ttf':text='{safe_caption}':fontcolor=white:fontsize=82:borderw=8:bordercolor=black:x=(w-text_w)/2:y=(430-text_h)/2[v]"
+            );
+            let result = Command::new(&ffmpeg)
+                .creation_flags(0x08000000)
+                .args(["-hide_banner", "-y", "-i"])
+                .arg(&input)
+                .args([
+                    "-filter_complex", &filter,
+                    "-map", "[v]",
+                    "-map", "0:a?",
+                    "-r", "30",
+                    "-c:v", "libx264",
+                    "-preset", "veryfast",
+                    "-crf", "19",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    "-b:a", "160k",
+                    "-movflags", "+faststart",
+                ])
+                .arg(&output)
+                .output();
+
+            let outcome = match result {
+                Ok(r) if r.status.success() && output.is_file() => Ok(output.clone()),
+                Ok(r) => {
+                    let detail = String::from_utf8_lossy(&r.stderr);
+                    let line = detail.lines().last().unwrap_or("FFmpeg could not render the Asphalt layout.");
+                    Err(format!("Asphalt Preset export failed: {line}"))
+                }
+                Err(e) => Err(format!("Could not start FFmpeg for Asphalt Preset: {e}")),
+            };
+            let _ = tx.send(outcome);
+        });
+    }
+
     fn resize_last(&mut self, width: u32, height: u32) {
         let Some(input) = self.last_file.clone() else {
             self.status = "Record a video first.".into();
@@ -1133,7 +1209,7 @@ impl eframe::App for LiteCapture {
                 ui.add_space(10.0);
                 for (page, icon, name) in [
                     (Page::Home,"⌂","Overview"),(Page::Sources,"▣","Capture sources"),
-                    (Page::Recording,"◉","Studio"),(Page::Files,"▤","Recordings"),
+                    (Page::Recording,"◉","Studio"),(Page::Editor,"✦","Video editor"),(Page::Files,"▤","Recordings"),
                 ] {
                     if Self::nav_button(ui, self.page == page, icon, name) { self.page = page; }
                     ui.add_space(4.0);
@@ -1430,6 +1506,49 @@ impl eframe::App for LiteCapture {
                         }
                     }
                     ui.small(&self.ai_install_status);
+                }
+                Page::Editor => {
+                    ui.label(egui::RichText::new("SHORT-FORM VIDEO EDITOR").small().strong()
+                        .color(egui::Color32::from_rgb(91, 190, 255)));
+                    ui.heading(egui::RichText::new("Video editor").size(26.0));
+                    ui.label("Choose a built-in layout and render a separate copy. Your original recording stays untouched.");
+                    ui.add_space(12.0);
+                    egui::Frame::group(ui.style())
+                        .fill(egui::Color32::from_rgb(25, 34, 49))
+                        .inner_margin(egui::Margin::same(18.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.heading("✦  Asphalt Preset");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.colored_label(egui::Color32::from_rgb(91, 204, 154), "BUILT IN");
+                                });
+                            });
+                            ui.label("YouTube Shorts composition inspired by your reference: 9:16 canvas, bold caption panel, centered gameplay panel, and a blurred enlarged gameplay strip underneath.");
+                            ui.add_space(8.0);
+                            ui.label("Caption");
+                            ui.add(egui::TextEdit::singleline(&mut self.asphalt_caption)
+                                .hint_text("Type a short title…")
+                                .desired_width(ui.available_width()));
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Output");
+                                ui.strong("1080 × 1920 • 30 FPS • MP4 / H.264");
+                            });
+                            ui.small("The gameplay is center-cropped to fit the main panel. The lower panel is a blurred duplicate of the footage. Original audio is retained when present.");
+                            ui.add_space(12.0);
+                            let has_video = self.last_file.as_ref().map(|p| p.is_file()).unwrap_or(false);
+                            if ui.add_enabled(has_video && !self.export_running && self.recording.is_none(),
+                                egui::Button::new(egui::RichText::new("Render Asphalt Preset").strong())
+                                    .min_size(egui::vec2(220.0, 42.0))).clicked() {
+                                self.export_asphalt_preset();
+                            }
+                            if !has_video {
+                                ui.small("Record a video first or select a recording in the library.");
+                            }
+                        });
+                    ui.add_space(12.0);
+                    ui.label(&self.status);
+                    ui.small("This first preset applies the full layout automatically. Interactive playback, draggable overlays, and timeline editing are separate editor features and are not included in this preset render yet.");
                 }
                 Page::Files => {
                     ui.label(egui::RichText::new("VIDEO LIBRARY").small().strong()
