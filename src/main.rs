@@ -521,7 +521,6 @@ Write-Output $exe.FullName
             }
             let _ = tx.send(outcome);
         });
-        });
     }
 
     fn refresh_apps(&mut self) {
