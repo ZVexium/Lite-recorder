@@ -1270,7 +1270,7 @@ impl eframe::App for LiteCapture {
                         });
                     ui.add_space(18.0);
                     ui.heading("Offline video enhancement");
-                    ui.label("Exports run after recording and can take a long time. They do not improve the original capture or its missing detail.");
+                    ui.label("These are manual actions only. Stopping a recording never starts an export, and the original file is kept unchanged.");
                     ui.horizontal(|ui| {
                         ui.label("Export frame rate");
                         egui::ComboBox::from_id_source("export_fps")
@@ -1474,7 +1474,7 @@ impl eframe::App for LiteCapture {
                                     ui.selectable_value(&mut self.final_height, 1440, "1440p");
                                 });
                         });
-                        ui.small("A resized copy is created after you stop recording. Live capture still uses the source size.");
+                        ui.small("Recording always saves the untouched source. Resizing is an explicit editor action and creates a separate copy.");
                         ui.add_enabled(false, egui::Checkbox::new(&mut self.audio_enabled, "Desktop audio loopback (coming soon)"));
                         ui.label("Recommended for Asphalt on Intel UHD: 30 FPS capture. This reduces capture/encoder work while leaving the game free to render at its normal FPS. Choose 60/120 only if the recorder stays stable.");
                         ui.label("Capture FPS is a target; the measured rate depends on the game's frame updates, display, and encoder.");
