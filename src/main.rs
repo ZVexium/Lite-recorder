@@ -375,7 +375,6 @@ Write-Output $exe.FullName
         let run_rife = target_fps > capture_fps;
         let rife_multiplier = if target_fps as f64 / capture_fps as f64 <= 2.0 { 2u32 } else { 4u32 };
         let rife_output_fps = capture_fps.saturating_mul(rife_multiplier);
-        let needs_final_interpolation = run_rife && target_fps > rife_output_fps;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let stem = input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording");
         let interpolated = input.with_file_name(format!("{stem}_RIFE_{stamp}.mp4"));
