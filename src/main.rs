@@ -982,7 +982,6 @@ Write-Output $exe.FullName
         let hover = ui.ctx().animate_bool(
             egui::Id::new(("nav-hover", label)),
             response.hovered(),
-            0.16
         );
         let selected_mix = if selected { 1.0 } else { 0.0 };
         let hover_mix = (hover * 0.42).max(selected_mix);
