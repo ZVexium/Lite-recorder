@@ -12,7 +12,7 @@ A lightweight Windows recording app written in Rust.
 ## Offline enhancement
 - Output sizes: 1080p, 1440p, 4K, and 8K (7680×4320).
 - Output frame rates: 60, 120, 144, 165, and 240 FPS.
-- When output FPS exceeds capture FPS, FFmpeg motion-compensated interpolation estimates additional frames. These are generated frames, not real frames captured from the game.
+- AI frame processing runs RIFE at the original source resolution before spatial upscaling. If the selected target cadence is still above the generated cadence, FFmpeg motion-compensated interpolation fills the remaining gap; if it is lower, the output is downsampled rather than padded with repeated frames. Generated frames are estimates, not real frames captured from the game. Motion blur, scene cuts, HUD animation, and fast movement can still cause artifacts.
 - Lanczos resizing changes pixel dimensions but cannot restore missing source detail.
 - Exports run in the background and try Intel Quick Sync where available. 4K/8K software fallback uses HEVC to reduce file size.
 - 8K/240 FPS interpolation is an extreme offline workload and may take a very long time or create very large files on integrated-graphics laptops. Keep the recording at 1080p/60 FPS for normal use and experiment with enhancement on a short test clip first.
@@ -25,7 +25,7 @@ A lightweight Windows recording app written in Rust.
 - Video2X is a separate AGPL-3.0 project. Lite Recorder downloads its unmodified upstream package only when requested; see the [Video2X source and license](https://github.com/k4yt3x/video2x).
 
 ## Playback finalisation
-After recording, Lite Recorder attempts a stream-copy remux with MP4 fast-start metadata. This can reduce player startup delays; it does not re-encode the video.
+Recordings use MP4/H.264 with fast-start metadata (the MP4 index is moved near the beginning of the file). This is broadly compatible and can reduce playback startup delays. Changing to a less compatible file extension would not make the video itself decode faster.
 
 ## Known limitations
 - Some protected content or games using exclusive fullscreen may still block app-window capture. Switch the game to borderless/windowed mode, or use desktop capture.
