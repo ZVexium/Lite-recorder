@@ -578,7 +578,7 @@ Write-Output $exe.FullName
     }
 
     fn output_file(&self) -> PathBuf {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         self.output_dir.join(format!("LiteRecorder_{stamp}.mp4"))
     }
 
