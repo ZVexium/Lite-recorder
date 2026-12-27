@@ -882,13 +882,7 @@ Write-Output $exe.FullName
 
         thread::spawn(move || {
             let filter = format!(
-                "[0:v]split=2[game_src][lower_src];\\
-                 [game_src]scale=1080:1000:force_original_aspect_ratio=increase,crop=1080:1000,setsar=1[game];\\
-                 [lower_src]scale=1080:490:force_original_aspect_ratio=increase,crop=1080:490,boxblur=28:8,eq=brightness=-0.12[lower];\\
-                 color=c=black:s=1080x1920:r=30[canvas];\\
-                 [canvas][lower]overlay=0:1430[bg];\\
-                 [bg][game]overlay=0:430[layout];\\
-                 [layout]drawbox=x=0:y=1426:w=1080:h=4:color=white@0.65:t=fill,drawtext=fontfile='C\\\\:/Windows/Fonts/arialbd.ttf':text='{safe_caption}':fontcolor=white:fontsize=82:borderw=8:bordercolor=black:x=(w-text_w)/2:y=(430-text_h)/2[v]"
+                "[0:v]split=2[game_src][lower_src];[game_src]scale=1080:1000:force_original_aspect_ratio=increase,crop=1080:1000,setsar=1[game];[lower_src]scale=1080:490:force_original_aspect_ratio=increase,crop=1080:490,boxblur=28:8,eq=brightness=-0.12[lower];color=c=black:s=1080x1920:r=30[canvas];[canvas][lower]overlay=0:1430[bg];[bg][game]overlay=0:430[layout];[layout]drawbox=x=0:y=1426:w=1080:h=4:color=white@0.65:t=fill,drawtext=fontfile='C\\\\:/Windows/Fonts/arialbd.ttf':text='{safe_caption}':fontcolor=white:fontsize=82:borderw=8:bordercolor=black:x=(w-text_w)/2:y=(430-text_h)/2[v]"
             );
             let result = Command::new(&ffmpeg)
                 .creation_flags(0x08000000)
