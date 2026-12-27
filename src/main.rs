@@ -858,6 +858,15 @@ Write-Output $exe.FullName
             self.status = "Stop recording and finish the current export first.".into();
             return;
         }
+        let caption = self.asphalt_caption.trim().to_string();
+        let safe_caption = caption
+            .replace('\\', "\\\\")
+            .replace(':', "\\:")
+            .replace('\'', "\\'")
+            .replace('%', "\\%")
+            .replace(',', "\\,")
+            .replace('[', "\\[")
+            .replace(']', "\\]");
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let stem = input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording");
         let output = input.with_file_name(format!("{stem}_Asphalt-Short_{stamp}.mp4"));
@@ -868,8 +877,13 @@ Write-Output $exe.FullName
         self.status = "Rendering Asphalt Preset • vertical Shorts layout • 1080×1920…".into();
 
         thread::spawn(move || {
+            let caption_filter = if safe_caption.is_empty() {
+                String::new()
+            } else {
+                format!(",drawtext=fontfile='C\\:/Windows/Fonts/arialbd.ttf':text='{safe_caption}':fontcolor=white:fontsize=82:borderw=8:bordercolor=black:x=(w-text_w)/2:y=(430-text_h)/2")
+            };
             let filter = format!(
-                "[0:v]split=2[game_src][lower_src];[game_src]scale=1080:1000:force_original_aspect_ratio=increase,crop=1080:1000,setsar=1[game];[lower_src]scale=1080:490:force_original_aspect_ratio=increase,crop=1080:490,boxblur=28:8,eq=brightness=-0.12[lower];color=c=black:s=1080x1920:r=30[canvas];[canvas][lower]overlay=0:1430[bg];[bg][game]overlay=0:430[layout];[layout]drawbox=x=0:y=1426:w=1080:h=4:color=white@0.65:t=fill[v]"
+                "[0:v]split=2[game_src][lower_src];[game_src]scale=1080:1000:force_original_aspect_ratio=increase,crop=1080:1000,setsar=1[game];[lower_src]scale=1080:490:force_original_aspect_ratio=increase,crop=1080:490,boxblur=28:8,eq=brightness=-0.12[lower];color=c=black:s=1080x1920:r=30[canvas];[canvas][lower]overlay=0:1430[bg];[bg][game]overlay=0:430[layout];[layout]drawbox=x=0:y=1426:w=1080:h=4:color=white@0.65:t=fill{caption_filter}[v]"
             );
             let result = Command::new(&ffmpeg)
                 .creation_flags(0x08000000)
@@ -1504,13 +1518,19 @@ impl eframe::App for LiteCapture {
                                     ui.colored_label(egui::Color32::from_rgb(91, 204, 154), "BUILT IN");
                                 });
                             });
-                            ui.label("YouTube Shorts composition inspired by your reference: 9:16 canvas, centered gameplay panel, and a blurred enlarged gameplay strip underneath. No track title or caption is added.");
+                            ui.label("YouTube Shorts composition: 9:16 canvas, centered gameplay panel, and a blurred enlarged gameplay strip underneath.");
+                            ui.add_space(8.0);
+                            ui.label("Your title (optional)");
+                            ui.add(egui::TextEdit::singleline(&mut self.asphalt_caption)
+                                .hint_text("Write any title you want…")
+                                .desired_width(ui.available_width()));
+                            ui.small("Leave this blank for no text. Your title appears in bold white with a black outline above the gameplay.");
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
                                 ui.label("Output");
                                 ui.strong("1080 × 1920 • 30 FPS • MP4 / H.264");
                             });
-                            ui.small("No text is overlaid, so your track title stays separate. The gameplay is center-cropped to fit the main panel. The lower panel is a blurred duplicate of the footage. Original audio is retained when present.");
+                            ui.small("The title is optional and fully customizable; no song or track title is inserted automatically. The gameplay is center-cropped to fit the main panel. The lower panel is a blurred duplicate of the footage. Original audio is retained when present.");
                             ui.add_space(12.0);
                             let has_video = self.last_file.as_ref().map(|p| p.is_file()).unwrap_or(false);
                             if ui.add_enabled(has_video && !self.export_running && self.recording.is_none(),
