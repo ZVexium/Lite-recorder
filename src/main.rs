@@ -570,7 +570,9 @@ Write-Output $exe.FullName
     fn refresh_files(&mut self) {
         self.files = std::fs::read_dir(&self.output_dir).ok().into_iter().flatten()
             .filter_map(Result::ok).map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("mp4")).unwrap_or(false))
+            .filter(|p| p.extension().and_then(|s| s.to_str())
+                .map(|s| ["mp4", "mkv", "mov", "webm", "avi"].iter().any(|ext| s.eq_ignore_ascii_case(ext)))
+                .unwrap_or(false))
             .collect();
         self.files.sort_by(|a,b| b.file_name().cmp(&a.file_name()));
     }
