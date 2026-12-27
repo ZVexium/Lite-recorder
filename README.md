@@ -5,6 +5,7 @@ A lightweight Windows recording app written in Rust.
 ## Capture engine
 - App-window and primary-display capture use Windows Graphics Capture (WGC), not the older GDI/FFmpeg window grabber.
 - Frames are passed from the capture surface to the Windows Media Foundation H.264 encoder.
+- Stopping a recording only finalises the original capture. It does not launch an automatic resize, remux, preset render, or AI pass. All edits are explicit and create separate outputs.
 - Cursor capture is off by default to reduce visible cursor compositing flicker; enable it in Settings if needed.
 - The Recording page shows a measured frame-delivery rate beside the selected capture target.
 - Capture targets: 30, 60, or 120 FPS. The actual delivered rate depends on the display refresh, application output, driver, and system load. A 120 FPS setting cannot make a 60 FPS game produce 120 unique frames.
@@ -25,12 +26,13 @@ A lightweight Windows recording app written in Rust.
 - Video2X is a separate AGPL-3.0 project. Lite Recorder downloads its unmodified upstream package only when requested; see the [Video2X source and license](https://github.com/k4yt3x/video2x).
 
 ## Playback finalisation
-Recordings use MP4/H.264 with fast-start metadata (the MP4 index is moved near the beginning of the file). This is broadly compatible and can reduce playback startup delays. Changing to a less compatible file extension would not make the video itself decode faster.
+Recordings are MP4/H.264 for broad Windows and web compatibility. Recording stop no longer performs an automatic FFmpeg remux or re-encode, avoiding the old post-stop replacement step that could leave a video unusable. MP4 fast-start optimisation can be run as a separate copy operation; changing the extension alone does not make decoding faster.
 
 ## Known limitations
 - Some protected content or games using exclusive fullscreen may still block app-window capture. Switch the game to borderless/windowed mode, or use desktop capture.
 - Desktop capture currently targets the primary display, not a stitched multi-monitor canvas.
 - Desktop audio loopback and microphone capture are not implemented.
+- The Library can import MP4, MKV, MOV, WebM, and AVI files. Play opens the Windows default media player; embedded in-app playback is not implemented yet.
 - Hardware encoding depends on Windows Media Foundation and the Intel driver; the app cannot guarantee a specific hardware encoder.
 - No zero-FPS-loss or fixed-FPS guarantee is possible.
 
