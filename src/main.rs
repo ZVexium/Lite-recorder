@@ -9,6 +9,7 @@ use std::{
     error::Error,
     ffi::c_void,
     path::PathBuf,
+    io::Read,
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -157,6 +158,9 @@ struct LiteCapture {
     ai_install_status: String,
     ai_model: usize,
     asphalt_caption: String,
+    player_rx: Option<Receiver<Vec<u8>>>,
+    player_stop: Option<Arc<AtomicU64>>,
+    player_texture: Option<egui::TextureHandle>,
 }
 
 impl LiteCapture {
@@ -218,6 +222,9 @@ impl LiteCapture {
             ai_install_status,
             ai_model: 0,
             asphalt_caption: String::new(),
+            player_rx: None,
+            player_stop: None,
+            player_texture: None,
         };
         let _ = std::fs::create_dir_all(&app.output_dir);
         app.refresh_apps();
@@ -564,6 +571,79 @@ Write-Output $exe.FullName
             } else {
                 format!("Detected {} capturable app window(s).", self.apps.len())
             };
+        }
+    }
+
+    fn stop_preview(&mut self) {
+        if let Some(stop) = self.player_stop.take() {
+            stop.store(1, Ordering::Relaxed);
+        }
+        self.player_rx = None;
+        self.player_texture = None;
+    }
+
+    fn play_preview(&mut self, path: PathBuf) {
+        self.stop_preview();
+        let ffmpeg = self.ffmpeg.clone();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let stop = Arc::new(AtomicU64::new(0));
+        let thread_stop = stop.clone();
+        thread::spawn(move || {
+            const W: usize = 640;
+            const H: usize = 360;
+            const FRAME_BYTES: usize = W * H * 3;
+            let mut child = match Command::new(ffmpeg)
+                .creation_flags(0x08000000)
+                .args(["-hide_banner", "-loglevel", "error", "-re", "-i"])
+                .arg(&path)
+                .args(["-an", "-vf", "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(_) => return,
+            };
+            if let Some(mut stdout) = child.stdout.take() {
+                let mut frame = vec![0u8; FRAME_BYTES];
+                while thread_stop.load(Ordering::Relaxed) == 0 {
+                    match stdout.read_exact(&mut frame) {
+                        Ok(()) => {
+                            if tx.try_send(frame.clone()).is_err() {
+                                // Drop an old preview frame rather than queueing
+                                // seconds of latency behind the UI.
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        self.player_stop = Some(stop);
+        self.player_rx = Some(rx);
+        self.player_texture = None;
+        self.status = format!("Playing preview: {}", path.file_name().unwrap_or_default().to_string_lossy());
+    }
+
+    fn update_preview(&mut self, ctx: &egui::Context) {
+        let mut newest = None;
+        if let Some(rx) = &self.player_rx {
+            while let Ok(frame) = rx.try_recv() {
+                newest = Some(frame);
+            }
+        }
+        if let Some(frame) = newest {
+            let image = egui::ColorImage::from_rgb([640, 360], &frame);
+            if let Some(texture) = self.player_texture.as_mut() {
+                texture.set(image, egui::TextureOptions::LINEAR);
+            } else {
+                self.player_texture = Some(ctx.load_texture("video-preview", image, egui::TextureOptions::LINEAR));
+            }
+        }
+        if self.player_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 
@@ -968,6 +1048,7 @@ impl eframe::App for LiteCapture {
         }
         self.check_export();
         self.check_ai_install();
+        self.update_preview(ctx);
 
         if self.recording.is_some() {
             if let Some(counter) = &self.capture_frames {
@@ -1392,6 +1473,27 @@ impl eframe::App for LiteCapture {
                     });
                     ui.label(egui::RichText::new(self.output_dir.display().to_string()).small().weak());
                     ui.separator();
+                    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong("IN-APP PLAYER");
+                            if let Some(path) = self.last_file.clone() {
+                                if ui.button("▶ Play selected").clicked() { self.play_preview(path); }
+                                if ui.button("■ Stop").clicked() { self.stop_preview(); }
+                            } else {
+                                ui.label("Select a video below to preview it here.");
+                            }
+                        });
+                        if let Some(texture) = &self.player_texture {
+                            let available = ui.available_width().min(720.0);
+                            ui.image((texture.id(), egui::vec2(available, available * 9.0 / 16.0)));
+                        } else {
+                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 180.0),
+                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                                    ui.label(egui::RichText::new("VIDEO PREVIEW").color(egui::Color32::GRAY).strong());
+                                });
+                        }
+                        ui.small("Preview is decoded locally by FFmpeg at 640×360 to keep playback lightweight. Audio is not included in this preview yet.");
+                    });
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for path in self.files.clone() {
                             let selected = self.last_file.as_ref() == Some(&path);
@@ -1407,8 +1509,9 @@ impl eframe::App for LiteCapture {
                                         if ui.button("Show in folder").clicked() {
                                             let _ = Command::new("explorer.exe").arg("/select,").arg(&path).creation_flags(0x08000000).spawn();
                                         }
-                                        if ui.button("▶ Play").clicked() {
-                                            let _ = Command::new("cmd").args(["/C", "start", ""]).arg(&path).creation_flags(0x08000000).spawn();
+                                        if ui.button("▶ Preview").clicked() {
+                                            self.last_file = Some(path.clone());
+                                            self.play_preview(path.clone());
                                         }
                                         if ui.button("Edit").clicked() {
                                             self.last_file = Some(path.clone());
