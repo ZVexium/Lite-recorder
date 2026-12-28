@@ -588,6 +588,7 @@ Write-Output $exe.FullName
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(2);
         let stop = Arc::new(AtomicU64::new(0));
         let thread_stop = stop.clone();
+        let preview_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         thread::spawn(move || {
             const W: usize = 640;
             const H: usize = 360;
@@ -624,7 +625,7 @@ Write-Output $exe.FullName
         self.player_stop = Some(stop);
         self.player_rx = Some(rx);
         self.player_texture = None;
-        self.status = format!("Playing preview: {}", path.file_name().unwrap_or_default().to_string_lossy());
+        self.status = format!("Playing preview: {}", preview_name);
     }
 
     fn update_preview(&mut self, ctx: &egui::Context) {
