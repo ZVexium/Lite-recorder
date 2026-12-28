@@ -795,29 +795,90 @@ Write-Output $exe.FullName
 
     fn stop(&mut self) {
         if let Some(control) = self.recording.take() {
-            // Ask WGC to stop first. on_closed() finalises the Media Foundation
-            // encoder after the final frame callback, avoiding a finish/send race.
+            // CaptureControl::stop consumes the control and joins/stops capture.
+            // The capture handler's on_closed callback finalizes the encoder.
             let stop_result = control.stop();
-            let wait_result = control.wait();
             self.finish_capture_rate();
             self.capture_frames = None;
-            match (stop_result, wait_result) {
-                (Ok(()), Ok(())) => {
-                    self.refresh_files();
+            self.refresh_files();
+            match stop_result {
+                Ok(()) => {
                     self.status = self.last_file.as_ref()
                         .map(|p| format!("Original recording saved: {}", p.file_name().unwrap_or_default().to_string_lossy()))
-                        .unwrap_or_else(|| "Recording saved.".into());
+                        .unwrap_or_else(|| "Recording stopped. Check the library for the saved file.".into());
                 }
-                (Err(e), _) => {
-                    self.refresh_files();
-                    self.status = format!("Capture stop failed; check the original file: {e}");
-                }
-                (_, Err(e)) => {
-                    self.refresh_files();
-                    self.status = format!("Capture finalisation failed; check the original file: {e}");
-                }
+                Err(e) => self.status = format!("Capture stop reported an error; check the original file: {e}"),
             }
         }
+    }
+
+    fn export_asphalt_preset(&mut self) {
+        let Some(input) = self.last_file.clone().filter(|p| p.is_file()) else {
+            self.status = "Record a video first, then apply the Asphalt Preset.".into();
+            return;
+        };
+        if self.export_running || self.recording.is_some() {
+            self.status = "Stop recording and finish the current export first.".into();
+            return;
+        }
+        let caption = self.asphalt_caption.trim().to_string();
+        let safe_caption = caption
+            .replace('\\', "\\\\")
+            .replace(':', "\\:")
+            .replace('\'', "\\'")
+            .replace('%', "\\%")
+            .replace(',', "\\,")
+            .replace('[', "\\[")
+            .replace(']', "\\]");
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        let stem = input.file_stem().and_then(|v| v.to_str()).unwrap_or("recording");
+        let output = input.with_file_name(format!("{stem}_Asphalt-Short_{stamp}.mp4"));
+        let ffmpeg = self.ffmpeg.clone();
+        let (tx, rx) = mpsc::channel();
+        self.export_rx = Some(rx);
+        self.export_running = true;
+        self.status = "Rendering Asphalt Preset • vertical Shorts layout • 1080×1920…".into();
+
+        thread::spawn(move || {
+            let caption_filter = if safe_caption.is_empty() {
+                String::new()
+            } else {
+                format!(",drawtext=fontfile='C\\:/Windows/Fonts/arialbd.ttf':text='{safe_caption}':fontcolor=white:fontsize=82:borderw=8:bordercolor=black:x=(w-text_w)/2:y=(430-text_h)/2")
+            };
+            let filter = format!(
+                "[0:v]split=2[game_src][lower_src];[game_src]scale=1080:1000:force_original_aspect_ratio=increase,crop=1080:1000,setsar=1[game];[lower_src]scale=1080:490:force_original_aspect_ratio=increase,crop=1080:490,boxblur=28:8,eq=brightness=-0.12[lower];color=c=black:s=1080x1920:r=30[canvas];[canvas][lower]overlay=0:1430[bg];[bg][game]overlay=0:430[layout];[layout]drawbox=x=0:y=1426:w=1080:h=4:color=white@0.65:t=fill{caption_filter}[v]"
+            );
+            let result = Command::new(&ffmpeg)
+                .creation_flags(0x08000000)
+                .args(["-hide_banner", "-y", "-i"])
+                .arg(&input)
+                .args([
+                    "-filter_complex", &filter,
+                    "-map", "[v]",
+                    "-map", "0:a?",
+                    "-r", "30",
+                    "-c:v", "libx264",
+                    "-preset", "veryfast",
+                    "-crf", "19",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    "-b:a", "160k",
+                    "-movflags", "+faststart",
+                ])
+                .arg(&output)
+                .output();
+
+            let outcome = match result {
+                Ok(r) if r.status.success() && output.is_file() => Ok(output.clone()),
+                Ok(r) => {
+                    let detail = String::from_utf8_lossy(&r.stderr);
+                    let line = detail.lines().last().unwrap_or("FFmpeg could not render the Asphalt layout.");
+                    Err(format!("Asphalt Preset export failed: {line}"))
+                }
+                Err(e) => Err(format!("Could not start FFmpeg for Asphalt Preset: {e}")),
+            };
+            let _ = tx.send(outcome);
+        });
     }
 
     fn resize_last(&mut self, width: u32, height: u32) {
