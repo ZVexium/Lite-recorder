@@ -1570,6 +1570,27 @@ impl eframe::App for LiteCapture {
                             ui.label("Song out (sec)");ui.add(egui::DragValue::new(&mut self.editor_music_end).speed(0.1).clamp_range(0.1..=86400.0));
                         });
                         ui.small("Set the source start and end of the music segment. Spotify's full catalogue cannot be embedded or downloaded as editable tracks; use licensed audio files.");
+                        let music_dir = self.output_dir.join("Music");
+                        let _ = std::fs::create_dir_all(&music_dir);
+                        if ui.button("＋ Add track to my music library").clicked() {
+                            if let Some(source) = rfd::FileDialog::new().add_filter("Audio files", &["mp3","wav","m4a","aac","ogg","flac"]).pick_file() {
+                                let destination = music_dir.join(source.file_name().unwrap_or_default());
+                                let chosen = if source == destination { Some(destination) } else if std::fs::copy(&source, &destination).is_ok() { Some(destination) } else { None };
+                                if let Some(path) = chosen { self.editor_music_path = Some(path); }
+                            }
+                        }
+                        ui.strong("MY MUSIC LIBRARY");
+                        let tracks: Vec<PathBuf> = std::fs::read_dir(&music_dir).ok().into_iter().flatten()
+                            .filter_map(Result::ok).map(|e| e.path())
+                            .filter(|p| p.extension().and_then(|x| x.to_str()).map(|x| ["mp3","wav","m4a","aac","ogg","flac"].iter().any(|v| x.eq_ignore_ascii_case(v))).unwrap_or(false))
+                            .collect();
+                        if tracks.is_empty() { ui.small("Your library is empty. Add licensed music files to see them listed here."); }
+                        for track in tracks {
+                            let selected = self.editor_music_path.as_ref() == Some(&track);
+                            if ui.selectable_label(selected, format!("♪  {}", track.file_name().unwrap_or_default().to_string_lossy())).clicked() {
+                                self.editor_music_path = Some(track);
+                            }
+                        }
                         ui.horizontal(|ui| {
                             if ui.button("YouTube Audio Library").clicked(){let _=Command::new("cmd").args(["/C","start","","https://www.youtube.com/audiolibrary"]).creation_flags(0x08000000).spawn();}
                             if ui.button("Pixabay Music").clicked(){let _=Command::new("cmd").args(["/C","start","","https://pixabay.com/music/"]).creation_flags(0x08000000).spawn();}
