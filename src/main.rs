@@ -596,14 +596,14 @@ Write-Output $exe.FullName
         let thread_stop = stop.clone();
         let preview_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         thread::spawn(move || {
-            const W: usize = 640;
-            const H: usize = 360;
+            const W: usize = 480;
+            const H: usize = 270;
             const FRAME_BYTES: usize = W * H * 3;
             let mut child = match Command::new(ffmpeg)
                 .creation_flags(0x08000000)
-                .args(["-hide_banner", "-loglevel", "error", "-re", "-i"])
+                .args(["-hide_banner", "-loglevel", "error", "-hwaccel", "auto", "-re", "-i"])
                 .arg(&path)
-                .args(["-an", "-vf", "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+                .args(["-an", "-vf", "fps=24,scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
@@ -642,7 +642,7 @@ Write-Output $exe.FullName
             }
         }
         if let Some(frame) = newest {
-            let image = egui::ColorImage::from_rgb([640, 360], &frame);
+            let image = egui::ColorImage::from_rgb([480, 270], &frame);
             if let Some(texture) = self.player_texture.as_mut() {
                 texture.set(image, egui::TextureOptions::LINEAR);
             } else {
@@ -1548,7 +1548,7 @@ impl eframe::App for LiteCapture {
                         } else {
                             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(),180.0),egui::Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{ui.label(egui::RichText::new("VIDEO PREVIEW").color(egui::Color32::GRAY).strong());});
                         }
-                        ui.small("Lightweight 640×360 preview. The exported video keeps its source dimensions.");
+                        ui.small("Lightweight 480×270 / 24 FPS preview with automatic hardware decoding where supported. Export keeps the source dimensions.");
                     });
                     egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14.0)).show(ui,|ui| {
                         ui.horizontal(|ui| {ui.strong("VIDEO TRACK");ui.label("Trim the clip");});
@@ -1649,7 +1649,7 @@ impl eframe::App for LiteCapture {
                                     ui.label(egui::RichText::new("VIDEO PREVIEW").color(egui::Color32::GRAY).strong());
                                 });
                         }
-                        ui.small("Preview is decoded locally by FFmpeg at 640×360 to keep playback lightweight. Audio is not included in this preview yet.");
+                        ui.small("Preview uses FFmpeg automatic hardware decoding where available and a 480×270 / 24 FPS lightweight stream. Audio is not included in this preview yet.");
                     });
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for path in self.files.clone() {
