@@ -161,6 +161,9 @@ struct LiteCapture {
     player_rx: Option<Receiver<Vec<u8>>>,
     player_stop: Option<Arc<AtomicU64>>,
     player_texture: Option<egui::TextureHandle>,
+    editor_clip_start: f64, editor_clip_end: f64,
+    editor_music_start: f64, editor_music_end: f64,
+    editor_music_path: Option<PathBuf>, editor_output_name: String,
 }
 
 impl LiteCapture {
@@ -225,6 +228,9 @@ impl LiteCapture {
             player_rx: None,
             player_stop: None,
             player_texture: None,
+            editor_clip_start: 0.0, editor_clip_end: 30.0,
+            editor_music_start: 0.0, editor_music_end: 30.0,
+            editor_music_path: None, editor_output_name: "Edited_video.mp4".into(),
         };
         let _ = std::fs::create_dir_all(&app.output_dir);
         app.refresh_apps();
@@ -646,6 +652,44 @@ Write-Output $exe.FullName
         if self.player_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
+    }
+
+    fn start_editor_export(&mut self) {
+        let Some(input) = self.last_file.clone().filter(|p| p.is_file()) else { self.status = "Import or select a video first.".into(); return; };
+        if self.export_running || self.recording.is_some() { self.status = "Stop recording and finish the current export first.".into(); return; }
+        let start = self.editor_clip_start.max(0.0);
+        let end = self.editor_clip_end;
+        if !start.is_finite() || !end.is_finite() || end <= start { self.status = "Clip end must be greater than clip start.".into(); return; }
+        let duration = end - start;
+        let music = self.editor_music_path.clone().filter(|p| p.is_file());
+        let music_start = self.editor_music_start.max(0.0);
+        let music_end = self.editor_music_end;
+        if music.is_some() && (!music_end.is_finite() || music_end <= music_start) { self.status = "Music end must be greater than music start.".into(); return; }
+        let mut name = self.editor_output_name.trim().to_string();
+        if name.is_empty() { name = "Edited_video.mp4".into(); }
+        if !name.to_ascii_lowercase().ends_with(".mp4") { name.push_str(".mp4"); }
+        let output = input.parent().unwrap_or_else(|| std::path::Path::new(".")).join(name);
+        if output == input { self.status = "Choose another output filename to protect the original.".into(); return; }
+        let ffmpeg = self.ffmpeg.clone();
+        let (tx, rx) = mpsc::channel();
+        self.export_rx = Some(rx); self.export_running = true;
+        self.status = "Exporting your edit to a playback-friendly MP4…".into();
+        thread::spawn(move || {
+            let mut cmd = Command::new(&ffmpeg);
+            cmd.creation_flags(0x08000000).args(["-hide_banner","-y","-ss"]).arg(format!("{start:.3}")).arg("-i").arg(&input).arg("-t").arg(format!("{duration:.3}"));
+            if let Some(music_path) = music.as_ref() {
+                let music_duration = (music_end - music_start).min(duration);
+                cmd.arg("-ss").arg(format!("{music_start:.3}")).arg("-t").arg(format!("{music_duration:.3}")).arg("-i").arg(music_path)
+                    .args(["-map","0:v:0","-map","1:a:0"]);
+            } else { cmd.args(["-map","0:v:0","-map","0:a?"]); }
+            let result = cmd.args(["-c:v","libx264","-preset","ultrafast","-crf","20","-pix_fmt","yuv420p","-c:a","aac","-b:a","160k","-movflags","+faststart"]).arg(&output).output();
+            let outcome = match result {
+                Ok(r) if r.status.success() && output.is_file() => Ok(output.clone()),
+                Ok(r) => { let d=String::from_utf8_lossy(&r.stderr); Err(format!("Editor export failed: {}",d.lines().rev().find(|x|!x.trim().is_empty()).unwrap_or("FFmpeg failed."))) },
+                Err(e) => Err(format!("Could not start FFmpeg: {e}")),
+            };
+            let _=tx.send(outcome);
+        });
     }
 
     fn refresh_files(&mut self) {
@@ -1071,6 +1115,13 @@ Write-Output $exe.FullName
 
 impl eframe::App for LiteCapture {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(path)=dropped.iter().find_map(|f|f.path.clone()) {
+            if path.is_file() && path.extension().and_then(|e|e.to_str()).map(|e|["mp4","mkv","mov","webm","avi"].iter().any(|x|e.eq_ignore_ascii_case(x))).unwrap_or(false) {
+                self.last_file=Some(path.clone()); self.page=Page::Editor;
+                self.status=format!("Imported by drag and drop: {}",path.file_name().unwrap_or_default().to_string_lossy());
+            }
+        }
         let mut toggle = false;
         let mut stop_now = false;
         if let Some(rx) = &self.hotkeys {
@@ -1468,48 +1519,70 @@ impl eframe::App for LiteCapture {
                     ui.small(&self.ai_install_status);
                 }
                 Page::Editor => {
-                    ui.label(egui::RichText::new("SHORT-FORM VIDEO EDITOR").small().strong()
-                        .color(egui::Color32::from_rgb(91, 190, 255)));
-                    ui.heading(egui::RichText::new("Video editor").size(26.0));
-                    ui.label("Choose a built-in layout and render a separate copy. Your original recording stays untouched.");
-                    ui.add_space(12.0);
-                    egui::Frame::group(ui.style())
-                        .fill(egui::Color32::from_rgb(25, 34, 49))
-                        .inner_margin(egui::Margin::same(18.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.heading("✦  Asphalt Preset");
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.colored_label(egui::Color32::from_rgb(91, 204, 154), "BUILT IN");
-                                });
-                            });
-                            ui.label("YouTube Shorts composition: 9:16 canvas, centered gameplay panel, and a blurred enlarged gameplay strip underneath.");
-                            ui.add_space(8.0);
-                            ui.label("Your title (optional)");
-                            ui.add(egui::TextEdit::singleline(&mut self.asphalt_caption)
-                                .hint_text("Write any title you want…")
-                                .desired_width(ui.available_width()));
-                            ui.small("Leave this blank for no text. Your title appears in bold white with a black outline above the gameplay.");
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Output");
-                                ui.strong("1080 × 1920 • 30 FPS • MP4 / H.264");
-                            });
-                            ui.small("The title is optional and fully customizable; no song or track title is inserted automatically. The gameplay is center-cropped to fit the main panel. The lower panel is a blurred duplicate of the footage. Original audio is retained when present.");
-                            ui.add_space(12.0);
-                            let has_video = self.last_file.as_ref().map(|p| p.is_file()).unwrap_or(false);
-                            if ui.add_enabled(has_video && !self.export_running && self.recording.is_none(),
-                                egui::Button::new(egui::RichText::new("Render Asphalt Preset").strong())
-                                    .min_size(egui::vec2(220.0, 42.0))).clicked() {
-                                self.export_asphalt_preset();
+                    ui.label(egui::RichText::new("VIDEO EDITOR • TIMELINE WORKSPACE").small().strong().color(egui::Color32::from_rgb(91,190,255)));
+                    ui.heading(egui::RichText::new("Edit your video").size(26.0));
+                    ui.horizontal(|ui| {
+                        if ui.button("＋ Add video").clicked() {
+                            if let Some(p)=rfd::FileDialog::new().add_filter("Video files",&["mp4","mkv","mov","webm","avi"]).pick_file() {
+                                self.last_file=Some(p); self.editor_clip_start=0.0; self.editor_clip_end=30.0;
                             }
-                            if !has_video {
-                                ui.small("Record a video first or select a recording in the library.");
+                        }
+                        if ui.button("Choose music").clicked() {
+                            if let Some(p)=rfd::FileDialog::new().add_filter("Audio files",&["mp3","wav","m4a","aac","ogg","flac"]).pick_file() { self.editor_music_path=Some(p); }
+                        }
+                        if ui.button("Clear music").clicked() { self.editor_music_path=None; }
+                    });
+                    if let Some(p)=self.last_file.as_ref() { ui.label(egui::RichText::new(p.display().to_string()).small().weak()); }
+                    else { ui.label("Add a video here, choose one from Recordings, or drag a video onto this window."); }
+                    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14.0)).show(ui,|ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong("PREVIEW");
+                            if let Some(p)=self.last_file.clone() {
+                                if ui.button("▶ Play").clicked() { self.play_preview(p); }
+                                if ui.button("■ Stop").clicked() { self.stop_preview(); }
                             }
                         });
-                    ui.add_space(12.0);
+                        if let Some(t)=&self.player_texture {
+                            let w=ui.available_width().min(720.0); ui.image((t.id(),egui::vec2(w,w*9.0/16.0)));
+                        } else {
+                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(),180.0),egui::Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{ui.label(egui::RichText::new("VIDEO PREVIEW").color(egui::Color32::GRAY).strong());});
+                        }
+                        ui.small("Lightweight 640×360 preview. The exported video keeps its source dimensions.");
+                    });
+                    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14.0)).show(ui,|ui| {
+                        ui.horizontal(|ui| {ui.strong("VIDEO TRACK");ui.label("Trim the clip");});
+                        ui.horizontal(|ui| {
+                            ui.label("Clip in (sec)"); ui.add(egui::DragValue::new(&mut self.editor_clip_start).speed(0.1).range(0.0..=86400.0));
+                            ui.label("Clip out (sec)"); ui.add(egui::DragValue::new(&mut self.editor_clip_end).speed(0.1).range(0.1..=86400.0));
+                        });
+                        ui.label(format!("Selected range: {:.1}s → {:.1}s  •  {:.1}s duration",self.editor_clip_start,self.editor_clip_end,(self.editor_clip_end-self.editor_clip_start).max(0.0)));
+                        let (r,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),22.0),egui::Sense::hover());
+                        ui.painter().rect_filled(r,4.0,egui::Color32::from_rgb(42,52,68));
+                        ui.painter().rect_filled(egui::Rect::from_min_max(r.left_top()+egui::vec2(3.0,3.0),r.right_bottom()-egui::vec2(3.0,3.0)),3.0,egui::Color32::from_rgb(43,143,207));
+                    });
+                    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14.0)).show(ui,|ui| {
+                        ui.horizontal(|ui| {ui.strong("MUSIC TRACK");ui.label("Use audio you own or are licensed to use");});
+                        if let Some(p)=self.editor_music_path.as_ref() {ui.label(format!("♪ {}",p.file_name().unwrap_or_default().to_string_lossy()));}
+                        else {ui.label("No music selected. Choose an audio file from your device.");}
+                        ui.horizontal(|ui| {
+                            ui.label("Song in (sec)");ui.add(egui::DragValue::new(&mut self.editor_music_start).speed(0.1).range(0.0..=86400.0));
+                            ui.label("Song out (sec)");ui.add(egui::DragValue::new(&mut self.editor_music_end).speed(0.1).range(0.1..=86400.0));
+                        });
+                        ui.small("Set the source start and end of the music segment. Spotify's full catalogue cannot be embedded or downloaded as editable tracks; use licensed audio files.");
+                        ui.horizontal(|ui| {
+                            if ui.button("YouTube Audio Library").clicked(){let _=Command::new("cmd").args(["/C","start","","https://www.youtube.com/audiolibrary"]).creation_flags(0x08000000).spawn();}
+                            if ui.button("Pixabay Music").clicked(){let _=Command::new("cmd").args(["/C","start","","https://pixabay.com/music/"]).creation_flags(0x08000000).spawn();}
+                        });
+                    });
+                    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14.0)).show(ui,|ui| {
+                        ui.strong("EXPORT");
+                        ui.horizontal(|ui| {ui.label("Filename");ui.add(egui::TextEdit::singleline(&mut self.editor_output_name).desired_width(260.0));});
+                        ui.label("MP4 • H.264 • AAC • fast-start metadata. Creates a new file; original stays untouched.");
+                        let can=self.last_file.as_ref().map(|p|p.is_file()).unwrap_or(false)&&!self.export_running&&self.recording.is_none();
+                        if ui.add_enabled(can,egui::Button::new("Export edited video").min_size(egui::vec2(210.0,40.0))).clicked(){self.start_editor_export();}
+                    });
                     ui.label(&self.status);
-                    ui.small("This first preset applies the full layout automatically. Interactive playback, draggable overlays, and timeline editing are separate editor features and are not included in this preset render yet.");
+                    ui.small("The Asphalt Shorts layout remains an optional preset in Studio, not the default editing workflow.");
                 }
                 Page::Files => {
                     ui.label(egui::RichText::new("VIDEO LIBRARY").small().strong()
