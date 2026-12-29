@@ -676,12 +676,13 @@ Write-Output $exe.FullName
         self.status = "Exporting your edit to a playback-friendly MP4…".into();
         thread::spawn(move || {
             let mut cmd = Command::new(&ffmpeg);
-            cmd.creation_flags(0x08000000).args(["-hide_banner","-y","-ss"]).arg(format!("{start:.3}")).arg("-i").arg(&input).arg("-t").arg(format!("{duration:.3}"));
+            cmd.creation_flags(0x08000000).args(["-hide_banner","-y","-ss"]).arg(format!("{start:.3}")).arg("-i").arg(&input);
             if let Some(music_path) = music.as_ref() {
                 let music_duration = (music_end - music_start).min(duration);
                 cmd.arg("-ss").arg(format!("{music_start:.3}")).arg("-t").arg(format!("{music_duration:.3}")).arg("-i").arg(music_path)
                     .args(["-map","0:v:0","-map","1:a:0"]);
             } else { cmd.args(["-map","0:v:0","-map","0:a?"]); }
+            cmd.arg("-t").arg(format!("{duration:.3}"));
             let result = cmd.args(["-c:v","libx264","-preset","ultrafast","-crf","20","-pix_fmt","yuv420p","-c:a","aac","-b:a","160k","-movflags","+faststart"]).arg(&output).output();
             let outcome = match result {
                 Ok(r) if r.status.success() && output.is_file() => Ok(output.clone()),
@@ -1552,8 +1553,8 @@ impl eframe::App for LiteCapture {
                     egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14.0)).show(ui,|ui| {
                         ui.horizontal(|ui| {ui.strong("VIDEO TRACK");ui.label("Trim the clip");});
                         ui.horizontal(|ui| {
-                            ui.label("Clip in (sec)"); ui.add(egui::DragValue::new(&mut self.editor_clip_start).speed(0.1).range(0.0..=86400.0));
-                            ui.label("Clip out (sec)"); ui.add(egui::DragValue::new(&mut self.editor_clip_end).speed(0.1).range(0.1..=86400.0));
+                            ui.label("Clip in (sec)"); ui.add(egui::DragValue::new(&mut self.editor_clip_start).speed(0.1).clamp_range(0.0..=86400.0));
+                            ui.label("Clip out (sec)"); ui.add(egui::DragValue::new(&mut self.editor_clip_end).speed(0.1).clamp_range(0.1..=86400.0));
                         });
                         ui.label(format!("Selected range: {:.1}s → {:.1}s  •  {:.1}s duration",self.editor_clip_start,self.editor_clip_end,(self.editor_clip_end-self.editor_clip_start).max(0.0)));
                         let (r,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),22.0),egui::Sense::hover());
@@ -1565,8 +1566,8 @@ impl eframe::App for LiteCapture {
                         if let Some(p)=self.editor_music_path.as_ref() {ui.label(format!("♪ {}",p.file_name().unwrap_or_default().to_string_lossy()));}
                         else {ui.label("No music selected. Choose an audio file from your device.");}
                         ui.horizontal(|ui| {
-                            ui.label("Song in (sec)");ui.add(egui::DragValue::new(&mut self.editor_music_start).speed(0.1).range(0.0..=86400.0));
-                            ui.label("Song out (sec)");ui.add(egui::DragValue::new(&mut self.editor_music_end).speed(0.1).range(0.1..=86400.0));
+                            ui.label("Song in (sec)");ui.add(egui::DragValue::new(&mut self.editor_music_start).speed(0.1).clamp_range(0.0..=86400.0));
+                            ui.label("Song out (sec)");ui.add(egui::DragValue::new(&mut self.editor_music_end).speed(0.1).clamp_range(0.1..=86400.0));
                         });
                         ui.small("Set the source start and end of the music segment. Spotify's full catalogue cannot be embedded or downloaded as editable tracks; use licensed audio files.");
                         ui.horizontal(|ui| {
